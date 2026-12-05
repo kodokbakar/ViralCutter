@@ -26,6 +26,7 @@
 | `issue-21` | Early-exit facecam reaction detection for gameplay-only streams | developer | `perf/issue-21` | `DONE` | Commits `3cee0e2`, `fc68528`; Tester PASS & Reviewer APPROVE; Merged into main (`f4482c2`) |
 | `issue-22` | Prioritize lightweight face detector for facecam reaction scoring | developer | `perf/issue-22` | `DONE` | Commits `c210aa2`, `afb97ca`; Tester PASS & Reviewer APPROVE; PR #26 merged (`6348ade`) |
 | `issue-23` | Fast-fail timeout guard and low token budget for LLM candidate refinement | developer | `perf/issue-23` | `DONE` | Commits `986e305`, `6fc5ebb`; Tester PASS & Reviewer APPROVE; Merged into main (`fd7ff06`) |
+| `issue-27` | Fix subtitle early desync in podcast mode (`smart_clipping=false`) due to keyframe snapping | developer / tester / reviewer / integrator | `fix/issue-27` (cleaned) | `DONE` | Commits `d269ff8`, `45cadaf`, merged into `main` (`a222ac8`); Tester PASS (14 mocked `unittest` + `py_compile`), Reviewer APPROVE; Colab E2E/full `pytest` deferred |
 
 Status: `TODO` · `WIP` · `BLOCKED` · `DONE`
 
@@ -45,6 +46,7 @@ Status: `TODO` · `WIP` · `BLOCKED` · `DONE`
 | `DEC-010` | **Parallel Cloud AI Segmentation & Pooled Clients (`issue-18`)**: Parallelized cloud LLM chunks via `ThreadPoolExecutor(max_workers=min(4, N))` (keeping `local`/`manual` sequential), pruned prompt rubrics with local `normalize_rubric_dict` hydration, thinned tags to 12s, enabled native JSON mode with 400 fallback, and pooled `requests.Session`/`genai.Client`. |
 | `DEC-011` | **Drive FUSE Facecam Scratch Pre-Extraction (`issue-19`)**: Pre-extracted only the cropped facecam quadrant via single-pass FFmpeg into local scratch storage on `/content/drive` & `/mnt/` mounts with 50MB disk guard and `already_cropped=True` coordinate mapping. |
 | `DEC-012` | **Lightweight Detector Cascade & Temporal ROI Caching (`issue-22`)**: Prioritized MediaPipe Face Mesh -> OpenCV Haar Cascade -> lazy InsightFace fallback with 30%-padded temporal ROI caching across sample offsets and guaranteed `face_mesh.close()` cleanup. |
+| `DEC-013` | **Keyframe-Aligned Transcript Window on Stream-Copied Cuts (`issue-27`)**: Preserved `#5` stream-copy cutting in `scripts/cut_segments.py` and probed `ffprobe` preceding keyframe/stream start & duration on non-empty stream-copied outputs to align `cut_json_transcript` (and 1-slice `segments_to_splice`) without breaking re-encode fallbacks or mocked tests. |
 
 ## Rules
 - Read this ledger before starting or resuming work.
