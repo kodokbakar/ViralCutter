@@ -1,0 +1,6 @@
+{
+  "name": "viralcutter-agents",
+  "displayName": "ViralCutter Agents",
+  "version": "1.0.0",
+  "description": "Orchestrator, brainstorm, and specialist subagents migrated from ViralCutter .opencode configuration."
+}
