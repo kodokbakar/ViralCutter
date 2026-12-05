@@ -175,12 +175,32 @@ class TestEditVideoSync(unittest.TestCase):
                 {"r_fps": 30.0, "avg_fps": 30.0, "nb_frames": 300, "v_duration": 10.0}
             )
         )
+        self.assertFalse(
+            edit_video._is_vfr_video(
+                {
+                    "r_fps": edit_video._parse_rate("30000/1001"),
+                    "avg_fps": 29.97,
+                    "nb_frames": 298,
+                    "v_duration": 10.0,
+                }
+            )
+        )
         self.assertTrue(edit_video._is_vfr_video({"r_fps": None, "avg_fps": 30.0}))
         self.assertTrue(edit_video._is_vfr_video({"r_fps": 1000.0, "avg_fps": 29.9}))
+        self.assertTrue(
+            edit_video._is_vfr_video(
+                {"r_fps": edit_video._parse_rate("90000/1"), "avg_fps": 30.0}
+            )
+        )
         self.assertTrue(edit_video._is_vfr_video({"r_fps": 30.0, "avg_fps": 27.5}))
         self.assertTrue(
             edit_video._is_vfr_video(
                 {"r_fps": 30.0, "avg_fps": 30.0, "nb_frames": 240, "v_duration": 10.0}
+            )
+        )
+        self.assertTrue(
+            edit_video._is_vfr_video(
+                {"r_fps": 30.0, "avg_fps": 30.0, "nb_frames": 280, "v_duration": None, "duration": 10.0}
             )
         )
 
@@ -269,6 +289,36 @@ class TestEditVideoSync(unittest.TestCase):
             self.assertIn("-an", seen_cmds[1])
             self.assertIn("setpts=PTS-STARTPTS,fps=30", seen_cmds[1])
 
+    def test_prepared_cfr_source_full_ffmpeg_failure_falls_back_to_input_and_cleans_up(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            final_dir = Path(tmpdir) / "final"
+            input_file = str(Path(tmpdir) / "clip.mp4")
+            vfr_timing = {
+                "v_start": 0.0, "a_start": 0.0, "has_audio": True,
+                "r_fps": 1000.0, "avg_fps": 30.0, "nb_frames": 300, "v_duration": 10.0, "duration": 10.0,
+            }
+            expected_cfr = final_dir / "temp_video_no_audio_3_cfr.mp4"
+            seen_cmds = []
+
+            def fail_all(cmd, *args, **kwargs):
+                seen_cmds.append(cmd)
+                # Simulate partial 0-byte output on disk from failed second pass
+                if len(seen_cmds) == 2:
+                    expected_cfr.write_bytes(b"")
+                raise subprocess.CalledProcessError(1, cmd)
+
+            with patch.object(edit_video, "_probe_media_timing", return_value=vfr_timing), \
+                 patch.object(edit_video, "get_best_encoder", return_value=("h264_nvenc", "fast")), \
+                 patch.object(edit_video.subprocess, "run", side_effect=fail_all):
+                with edit_video._prepared_cfr_source(input_file, 3, str(final_dir)) as (cap_path, timing):
+                    self.assertEqual(cap_path, input_file)
+                    self.assertEqual(timing, vfr_timing)
+
+            self.assertEqual(len(seen_cmds), 2)
+            self.assertIn("h264_nvenc", seen_cmds[0])
+            self.assertIn("libx264", seen_cmds[1])
+            self.assertFalse(expected_cfr.exists())
+
     # --- Group 5: finalize_video PTS alignment & audio modes ---
 
     def test_finalize_video_offsets_and_audio_modes(self):
@@ -340,6 +390,49 @@ class TestEditVideoSync(unittest.TestCase):
             cmd = cmds[-1]
             self.assertIn("1:a:0?", cmd)
             self.assertNotIn("-r", cmd)
+
+            # 5e: equal non-zero PTS (v_start=4.0, a_start=4.0) applies zero offset
+            out_file.write_bytes(b"video")
+            cmds.clear()
+            with patch.object(edit_video, "get_best_encoder", return_value=("libx264", "ultrafast")), \
+                 patch.object(edit_video.subprocess, "run", side_effect=lambda c, **kw: cmds.append(c) or _make_proc()):
+                edit_video.finalize_video(
+                    in_file, str(out_file), 1, 30.0, str(proj), str(final_dir),
+                    timing_info={"v_start": 4.0, "a_start": 4.0, "has_audio": True},
+                )
+            cmd = cmds[-1]
+            self.assertNotIn("-itsoffset", cmd)
+            self.assertIn("asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0", cmd)
+            self.assertNotIn("/TB", cmd[cmd.index("-af") + 1])
+
+            # 5f: negative a_start (-0.05) vs v_start (0.05) applies -itsoffset 0.100000
+            out_file.write_bytes(b"video")
+            cmds.clear()
+            with patch.object(edit_video, "get_best_encoder", return_value=("libx264", "ultrafast")), \
+                 patch.object(edit_video.subprocess, "run", side_effect=lambda c, **kw: cmds.append(c) or _make_proc()):
+                edit_video.finalize_video(
+                    in_file, str(out_file), 1, 30.0, str(proj), str(final_dir),
+                    timing_info={"v_start": 0.05, "a_start": -0.05, "has_audio": True},
+                )
+            cmd = cmds[-1]
+            itsoff_idx = cmd.index("-itsoffset")
+            self.assertEqual(cmd[itsoff_idx + 1], "0.100000")
+            self.assertEqual(cmd[itsoff_idx + 2], "-i")
+            self.assertEqual(cmd[itsoff_idx + 3], str(out_file))
+            self.assertIn("asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0", cmd)
+
+            # 5g: v_start=None with a_start=0.25 pads audio by 0.25s
+            out_file.write_bytes(b"video")
+            cmds.clear()
+            with patch.object(edit_video, "get_best_encoder", return_value=("libx264", "ultrafast")), \
+                 patch.object(edit_video.subprocess, "run", side_effect=lambda c, **kw: cmds.append(c) or _make_proc()):
+                edit_video.finalize_video(
+                    in_file, str(out_file), 1, 30.0, str(proj), str(final_dir),
+                    timing_info={"v_start": None, "a_start": 0.25, "has_audio": True},
+                )
+            cmd = cmds[-1]
+            self.assertNotIn("-itsoffset", cmd)
+            self.assertIn("asetpts=PTS-STARTPTS+0.250000/TB,aresample=async=1:first_pts=0", cmd)
 
     # --- Group 6: generate_short_* behaviors ---
 
@@ -535,6 +628,57 @@ class TestEditVideoSync(unittest.TestCase):
             self.assertEqual(mock_haar.call_args.kwargs["_media_timing"], vfr_timing)
             self.assertEqual(mock_fb3.call_args.kwargs["_preprocessed_input"], str(cfr_path))
             self.assertFalse(cfr_path.exists())
+
+    def test_edit_cascade_silent_vfr_video_normalizes_once_and_muxes_without_audio(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir)
+            cuts_dir = proj / "cuts"
+            final_dir = proj / "final"
+            cuts_dir.mkdir()
+            clip_path = cuts_dir / "000_90_Silent_original_scale.mp4"
+            clip_path.write_bytes(b"silent vfr clip")
+            cfr_path = final_dir / "temp_video_no_audio_0_cfr.mp4"
+            out_file = final_dir / "temp_video_no_audio_0.mp4"
+            silent_vfr = {
+                "v_start": 0.0, "a_start": None, "has_audio": False,
+                "r_fps": 90000.0, "avg_fps": 29.97, "nb_frames": 300, "v_duration": 10.0, "duration": 10.0,
+            }
+
+            run_cmds = []
+            popen_cmds = []
+            cap = _make_cap(fps=30.0, frames=[])
+            proc = MagicMock()
+            proc.stdin = MagicMock()
+
+            def fake_run(cmd, *a, **kw):
+                run_cmds.append(cmd)
+                if str(cfr_path) in cmd:
+                    cfr_path.write_bytes(b"cfr bytes")
+                elif str(out_file) in cmd:
+                    out_file.write_bytes(b"temp out")
+                return _make_proc(returncode=0)
+
+            def fake_popen(cmd, **kw):
+                popen_cmds.append(cmd)
+                out_file.write_bytes(b"raw encoded")
+                return proc
+
+            with patch.object(edit_video, "_probe_media_timing", return_value=silent_vfr) as mock_probe, \
+                 patch.object(edit_video, "get_best_encoder", return_value=("libx264", "ultrafast")), \
+                 patch.object(edit_video.subprocess, "run", side_effect=fake_run), \
+                 patch.object(edit_video.subprocess, "Popen", side_effect=fake_popen), \
+                 patch.object(edit_video.cv2, "VideoCapture", return_value=cap) as mock_vc:
+                edit_video.edit(project_folder=str(proj), face_model="none")
+
+            mock_probe.assert_called_once_with(str(clip_path))
+            mock_vc.assert_called_once_with(str(cfr_path))
+            self.assertEqual(len(popen_cmds), 1)
+            self.assertEqual(len(run_cmds), 2)
+            self.assertIn(str(cfr_path), run_cmds[0])
+            self.assertIn("-an", run_cmds[1])
+            self.assertNotIn(str(clip_path), run_cmds[1])
+            self.assertFalse(cfr_path.exists())
+            self.assertFalse(out_file.exists())
 
 
 if __name__ == "__main__":
