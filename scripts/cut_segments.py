@@ -3,9 +3,176 @@ from scripts import cut_json
 import os
 import subprocess
 import json
+import math
+from typing import Optional, Tuple
 
 # Explicitly flush all standard output prints immediately
 print = functools.partial(print, flush=True)
+
+
+def _parse_optional_float(value) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, str) and value.strip().upper() in ("", "N/A", "NAN"):
+        return None
+    try:
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _probe_stream_starts_and_duration(video_path: str) -> Optional[dict]:
+    """Probe video/audio stream start_time and container duration via ffprobe."""
+    cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-show_entries", "stream=codec_type,start_time:format=duration",
+        "-of", "json",
+        video_path,
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except (FileNotFoundError, OSError, subprocess.SubprocessError):
+        return None
+
+    if getattr(res, "returncode", 1) != 0 or not isinstance(getattr(res, "stdout", None), str):
+        return None
+
+    try:
+        data = json.loads(res.stdout)
+    except (ValueError, TypeError):
+        return None
+
+    if not isinstance(data, dict):
+        return None
+
+    v_start: Optional[float] = None
+    a_start: Optional[float] = None
+    streams = data.get("streams")
+    if isinstance(streams, list):
+        for stream in streams:
+            if not isinstance(stream, dict):
+                continue
+            codec_type = stream.get("codec_type")
+            if codec_type == "video" and v_start is None:
+                v_start = _parse_optional_float(stream.get("start_time"))
+            elif codec_type == "audio" and a_start is None:
+                a_start = _parse_optional_float(stream.get("start_time"))
+
+    fmt = data.get("format")
+    duration = _parse_optional_float(fmt.get("duration")) if isinstance(fmt, dict) else None
+    return {"v_start": v_start, "a_start": a_start, "duration": duration}
+
+
+def _probe_preceding_keyframe(input_file: str, target_seconds: float) -> Optional[float]:
+    """Find the latest video keyframe at or before target_seconds using bounded read_intervals."""
+    if target_seconds <= 0.0:
+        return 0.0
+
+    for lookback in (30.0, 120.0):
+        window_start = max(0.0, float(target_seconds) - lookback)
+        window_end = float(target_seconds) + 0.1
+        cmd = [
+            "ffprobe",
+            "-v", "error",
+            "-select_streams", "v:0",
+            "-read_intervals", f"{window_start:.3f}%{window_end:.3f}",
+            "-show_entries", "stream=start_time:packet=pts_time,dts_time,flags",
+            "-of", "json",
+            input_file,
+        ]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        except (FileNotFoundError, OSError, subprocess.SubprocessError):
+            return None
+
+        if getattr(res, "returncode", 1) != 0 or not isinstance(getattr(res, "stdout", None), str):
+            return None
+
+        try:
+            data = json.loads(res.stdout)
+        except (ValueError, TypeError):
+            return None
+
+        if not isinstance(data, dict):
+            return None
+
+        stream_start = 0.0
+        streams = data.get("streams")
+        if isinstance(streams, list) and streams and isinstance(streams[0], dict):
+            parsed_start = _parse_optional_float(streams[0].get("start_time"))
+            if parsed_start is not None:
+                stream_start = parsed_start
+
+        candidates = []
+        packets = data.get("packets")
+        if isinstance(packets, list):
+            for pkt in packets:
+                if not isinstance(pkt, dict):
+                    continue
+                if "K" not in str(pkt.get("flags", "")):
+                    continue
+                raw_ts = _parse_optional_float(pkt.get("pts_time"))
+                if raw_ts is None:
+                    raw_ts = _parse_optional_float(pkt.get("dts_time"))
+                if raw_ts is None:
+                    continue
+                rel_ts = max(0.0, raw_ts - stream_start)
+                if rel_ts <= float(target_seconds) + 1e-6:
+                    candidates.append(rel_ts)
+
+        if candidates:
+            return max(candidates)
+        if window_start <= 0.0:
+            break
+
+    return None
+
+
+def _resolve_effective_cut_window(
+    input_file: str,
+    output_path: str,
+    start_time_seconds: float,
+    duration_seconds: float,
+    used_stream_copy: bool,
+    skip_video: bool,
+) -> Tuple[float, float]:
+    """Resolve the actual [start, end] source window represented by a stream-copied clip."""
+    default_start = float(start_time_seconds)
+    default_end = default_start + float(duration_seconds)
+
+    if start_time_seconds <= 0.0:
+        return (default_start, default_end)
+    if not used_stream_copy and not skip_video:
+        return (default_start, default_end)
+    if not (os.path.exists(output_path) and os.path.getsize(output_path) > 0):
+        return (default_start, default_end)
+
+    clip_info = _probe_stream_starts_and_duration(output_path)
+    keyframe_start = _probe_preceding_keyframe(input_file, start_time_seconds)
+
+    v_start = clip_info.get("v_start") if clip_info else None
+    a_start = clip_info.get("a_start") if clip_info else None
+    clip_duration = clip_info.get("duration") if clip_info else None
+
+    candidate = default_start
+    if keyframe_start is not None and 0.0 <= keyframe_start <= default_start:
+        candidate = keyframe_start
+        if v_start is not None and a_start is not None:
+            if 0.0 < v_start < 1.0 and a_start <= v_start + 1e-3:
+                candidate = max(0.0, candidate - v_start)
+    elif v_start is not None and a_start is not None and (a_start - v_start) > 0.05:
+        candidate = max(0.0, default_start - (a_start - v_start))
+
+    effective_start = max(0.0, min(default_start, candidate))
+
+    if clip_duration is not None and clip_duration > 0.0:
+        effective_end = effective_start + clip_duration
+    else:
+        effective_end = max(default_end, effective_start + float(duration_seconds))
+
+    return (round(effective_start, 3), round(effective_end, 3))
 
 def check_nvenc_support():
     try:
@@ -120,6 +287,7 @@ def cut(segments, project_folder="tmp", skip_video=False):
 
             # VIDEO GENERATION
             sub_slices = segment.get("segments_to_splice") or segment.get("sub_segments")
+            used_stream_copy = False
             if not skip_video:
                 if sub_slices and isinstance(sub_slices, list) and len(sub_slices) > 1:
                     from scripts.smart_clipping import splice_topic_segments
@@ -206,11 +374,29 @@ def cut(segments, project_folder="tmp", skip_video=False):
                                 print(f"Generated segment: {output_filename}, Size: {file_size} bytes", flush=True)
                         except subprocess.CalledProcessError as e:
                             print(f"Error executing ffmpeg: {e}", flush=True)
+                    used_stream_copy = copy_success
             else:
                 print(f"Skipping video generation for {output_filename} (using existing). check json...", flush=True)
             
             # --- JSON CUTTING (ALWAYS RUN) ---
-            end_time_seconds = start_time_seconds + float(duration_seconds)
+            if sub_slices and isinstance(sub_slices, list) and len(sub_slices) > 1:
+                effective_start = start_time_seconds
+                effective_end = start_time_seconds + float(duration_seconds)
+                effective_sub_slices = sub_slices
+            else:
+                effective_start, effective_end = _resolve_effective_cut_window(
+                    input_file,
+                    output_path,
+                    start_time_seconds,
+                    duration_seconds,
+                    used_stream_copy,
+                    skip_video,
+                )
+                if sub_slices and isinstance(sub_slices, list) and len(sub_slices) == 1:
+                    delta = start_time_seconds - effective_start
+                    effective_sub_slices = [(max(0.0, float(sub_slices[0][0]) - delta), effective_end)]
+                else:
+                    effective_sub_slices = sub_slices
             
             # Nome do json correspondente ao vídeo FINAL com titulo
             json_output_filename = f"{base_name}_processed.json"
@@ -220,11 +406,11 @@ def cut(segments, project_folder="tmp", skip_video=False):
             cut_json.cut_json_transcript(
                 input_json_path,
                 json_output_path,
-                start_time_seconds,
-                end_time_seconds,
+                effective_start,
+                effective_end,
                 hook_title=seg_hook_title,
                 title=segment.get("title"),
-                segments_to_splice=sub_slices,
+                segments_to_splice=effective_sub_slices,
             )
             # --------------------
 
