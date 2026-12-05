@@ -1,9 +1,12 @@
+import contextlib
 import functools
 import json
+import math
 import cv2
 import numpy as np
 import os
 import subprocess
+from typing import Optional
 
 # Explicitly flush all standard output prints immediately
 print = functools.partial(print, flush=True)
@@ -99,101 +102,368 @@ def sort_by_proximity(new_faces, old_faces, center_func):
     
     return new_faces
 
-def generate_short_fallback(input_file, output_file, index, project_folder, final_folder, no_face_mode="padding"):
+def _parse_optional_float(val) -> Optional[float]:
+    if val is None:
+        return None
+    if isinstance(val, str) and val.strip().upper() in ("", "N/A", "NAN"):
+        return None
+    try:
+        parsed = float(val)
+        return parsed if math.isfinite(parsed) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _parse_rate(val) -> Optional[float]:
+    if val is None:
+        return None
+    if isinstance(val, str):
+        text = val.strip()
+        if text.upper() in ("", "N/A", "NAN"):
+            return None
+        if "/" in text:
+            num_str, den_str = text.split("/", 1)
+            num = _parse_optional_float(num_str)
+            den = _parse_optional_float(den_str)
+            if num is None or den is None or den <= 0.0:
+                return None
+            rate = num / den
+        else:
+            rate = _parse_optional_float(text)
+    else:
+        rate = _parse_optional_float(val)
+    if rate is None or not math.isfinite(rate) or rate <= 0.0:
+        return None
+    return rate
+
+
+def _probe_media_timing(video_path: str) -> Optional[dict]:
+    """Probe video/audio stream start_time, frame rates, frame count, and duration via ffprobe."""
+    cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-show_entries", "stream=codec_type,start_time,r_frame_rate,avg_frame_rate,nb_frames,duration:format=duration",
+        "-of", "json",
+        video_path,
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except (FileNotFoundError, OSError, subprocess.SubprocessError):
+        return None
+
+    if getattr(res, "returncode", 1) != 0 or not isinstance(getattr(res, "stdout", None), str):
+        return None
+
+    try:
+        data = json.loads(res.stdout)
+    except (ValueError, TypeError):
+        return None
+
+    if not isinstance(data, dict):
+        return None
+
+    v_start: Optional[float] = None
+    a_start: Optional[float] = None
+    has_audio = False
+    r_fps: Optional[float] = None
+    avg_fps: Optional[float] = None
+    nb_frames: Optional[int] = None
+    v_duration: Optional[float] = None
+    seen_video = False
+
+    streams = data.get("streams")
+    if isinstance(streams, list):
+        for stream in streams:
+            if not isinstance(stream, dict):
+                continue
+            codec_type = stream.get("codec_type")
+            if codec_type == "video" and not seen_video:
+                seen_video = True
+                v_start = _parse_optional_float(stream.get("start_time"))
+                r_fps = _parse_rate(stream.get("r_frame_rate"))
+                avg_fps = _parse_rate(stream.get("avg_frame_rate"))
+                raw_nb = _parse_optional_float(stream.get("nb_frames"))
+                if raw_nb is not None and raw_nb > 0:
+                    nb_frames = int(raw_nb)
+                v_duration = _parse_optional_float(stream.get("duration"))
+            elif codec_type == "audio" and not has_audio:
+                has_audio = True
+                a_start = _parse_optional_float(stream.get("start_time"))
+
+    fmt = data.get("format")
+    duration = _parse_optional_float(fmt.get("duration")) if isinstance(fmt, dict) else None
+
+    return {
+        "v_start": v_start,
+        "a_start": a_start,
+        "has_audio": has_audio,
+        "r_fps": r_fps,
+        "avg_fps": avg_fps,
+        "nb_frames": nb_frames,
+        "v_duration": v_duration,
+        "duration": duration,
+    }
+
+
+def _is_vfr_video(timing: Optional[dict]) -> bool:
+    """Return True when probed stream rates or frame count indicate variable frame rate."""
+    if not timing:
+        return False
+
+    r_fps = timing.get("r_fps")
+    avg_fps = timing.get("avg_fps")
+    if r_fps is None or r_fps <= 0.0 or avg_fps is None or avg_fps <= 0.0:
+        return True
+    if r_fps > 120.0 or avg_fps > 120.0:
+        return True
+    if abs(r_fps - avg_fps) / max(r_fps, avg_fps) > 0.015:
+        return True
+
+    nb_frames = timing.get("nb_frames")
+    v_duration = timing.get("v_duration") if timing.get("v_duration") is not None else timing.get("duration")
+    if nb_frames and nb_frames > 0 and v_duration is not None and v_duration > 1.0:
+        est_fps = nb_frames / v_duration
+        if est_fps > 0.0 and abs(est_fps - avg_fps) / max(est_fps, avg_fps) > 0.02:
+            return True
+
+    return False
+
+
+def _choose_cfr_target_fps(timing: Optional[dict]) -> float:
+    """Select a sensible CFR target FPS from probed video metadata."""
+    if isinstance(timing, dict):
+        r_fps = timing.get("r_fps")
+        avg_fps = timing.get("avg_fps")
+        if (
+            r_fps is not None
+            and avg_fps is not None
+            and 1.0 <= r_fps <= 120.0
+            and avg_fps > 0.0
+            and abs(r_fps - avg_fps) / max(r_fps, avg_fps) <= 0.05
+        ):
+            return float(r_fps)
+
+        if avg_fps is not None and math.isfinite(avg_fps) and avg_fps > 0.0:
+            for standard in (24.0, 25.0, 30.0, 50.0, 60.0):
+                if abs(avg_fps - standard) <= 0.6:
+                    return standard
+            return min(60.0, max(10.0, float(avg_fps)))
+
+    return 30.0
+
+
+def _sanitize_fps(cap_fps, timing: Optional[dict] = None) -> float:
+    """Clamp/fallback invalid OpenCV CAP_PROP_FPS values using probed timing or 30.0."""
+    parsed = _parse_optional_float(cap_fps)
+    if parsed is not None and 1.0 <= parsed <= 120.0:
+        return parsed
+
+    if isinstance(timing, dict):
+        for key in ("avg_fps", "r_fps"):
+            cand = _parse_optional_float(timing.get(key))
+            if cand is not None and 1.0 <= cand <= 120.0:
+                return cand
+
+    return 30.0
+
+
+def _compute_av_offsets(timing: Optional[dict]) -> tuple:
+    """Compute relative (v_offset, a_offset) seconds needed to align A/V start PTS."""
+    if not isinstance(timing, dict):
+        return (0.0, 0.0)
+    if timing.get("has_audio") is True and timing.get("a_start") is not None:
+        v_s = timing["v_start"] if timing.get("v_start") is not None else 0.0
+        a_s = timing["a_start"]
+        base_pts = min(v_s, a_s)
+        return (max(0.0, v_s - base_pts), max(0.0, a_s - base_pts))
+    return (0.0, 0.0)
+
+
+@contextlib.contextmanager
+def _prepared_cfr_source(input_file, index, final_folder, timing=None):
+    """Normalize VFR inputs to a temporary CFR video-only file and clean it up on exit."""
+    if timing is None:
+        timing = _probe_media_timing(input_file)
+
+    source_path = input_file
+    candidate_cfr = None
+
+    try:
+        if _is_vfr_video(timing):
+            target_fps = _choose_cfr_target_fps(timing)
+            fps_str = f"{target_fps:.6f}".rstrip("0").rstrip(".")
+            os.makedirs(final_folder, exist_ok=True)
+            candidate_cfr = os.path.join(final_folder, f"temp_video_no_audio_{index}_cfr.mp4")
+
+            encoder_name, encoder_preset = get_best_encoder()
+            attempts = [(encoder_name, encoder_preset)]
+            if encoder_name != "libx264":
+                attempts.append(("libx264", "ultrafast"))
+
+            for enc_name, enc_preset in attempts:
+                cmd = [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", input_file,
+                    "-an",
+                    "-vf", f"setpts=PTS-STARTPTS,fps={fps_str}",
+                    "-c:v", enc_name, "-preset", enc_preset,
+                    "-pix_fmt", "yuv420p",
+                ]
+                if "nvenc" in enc_name or "amf" in enc_name:
+                    cmd.extend(["-b:v", "5M"])
+                cmd.append(candidate_cfr)
+
+                try:
+                    subprocess.run(cmd, check=True, capture_output=True, text=True)
+                    if os.path.exists(candidate_cfr) and os.path.getsize(candidate_cfr) > 0:
+                        source_path = candidate_cfr
+                        break
+                except (subprocess.CalledProcessError, FileNotFoundError, OSError) as e:
+                    print(f"VFR->CFR normalization failed with {enc_name}: {e}")
+
+        yield source_path, timing
+    finally:
+        if candidate_cfr and os.path.exists(candidate_cfr):
+            try:
+                os.remove(candidate_cfr)
+            except OSError:
+                pass
+
+
+def generate_short_fallback(input_file, output_file, index, project_folder, final_folder, no_face_mode="padding", _preprocessed_input=None, _media_timing=None):
     """Fallback function: Center Crop (Zoom) or Padding if detection fails."""
     print(f"Processing (Fallback): {input_file} | Mode: {no_face_mode}")
-    cap = cv2.VideoCapture(input_file)
-    if not cap.isOpened():
-        print(f"Error opening video: {input_file}")
-        return
+    prep_ctx = (
+        _prepared_cfr_source(input_file, index, final_folder, timing=_media_timing)
+        if _preprocessed_input is None
+        else contextlib.nullcontext((_preprocessed_input, _media_timing))
+    )
+    with prep_ctx as (capture_path, timing):
+        if timing is None and _preprocessed_input is not None:
+            timing = _probe_media_timing(input_file)
 
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    
-    # Target dimensions (9:16)
-    
-    target_width = 1080
-    target_height = 1920
-    
-    encoder_name, encoder_preset = get_best_encoder()
-    
-    # Use FFmpeg Pipe instead of cv2.VideoWriter to avoid OpenCV backend errors
-    ffmpeg_cmd = [
-        'ffmpeg', '-y', '-loglevel', 'error', '-hide_banner', '-stats',
-        '-f', 'rawvideo',
-        '-vcodec', 'rawvideo',
-        '-s', f'{target_width}x{target_height}',
-        '-pix_fmt', 'bgr24',
-        '-r', str(fps),
-        '-i', '-',
-        '-c:v', encoder_name,
-        '-preset', encoder_preset,
-        '-pix_fmt', 'yuv420p',
-        output_file
-    ]
-    
-    # If using hardware encoder, we might want to set bitrate to ensure quality
-    if "nvenc" in encoder_name or "amf" in encoder_name:
-         ffmpeg_cmd.extend(["-b:v", "5M"])
-    
-    process = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
+        cap = cv2.VideoCapture(capture_path)
+        if not cap.isOpened():
+            print(f"Error opening video: {capture_path}")
+            return
 
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
-        
-        if no_face_mode == "zoom":
-             result = crop_center_zoom(frame)
-        else:
-             result = resize_with_padding(frame)
-        
-        try:
-            # Write raw bytes to ffmpeg stdin
-            process.stdin.write(result.tobytes())
-        except Exception as e:
-            print(f"Error writing frame to ffmpeg pipe: {e}")
-            pass
-        
+        fps = _sanitize_fps(cap.get(cv2.CAP_PROP_FPS), timing)
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
+        # Target dimensions (9:16)
 
-    cap.release()
-    process.stdin.close()
-    process.wait()
-    
-    finalize_video(input_file, output_file, index, fps, project_folder, final_folder)
+        target_width = 1080
+        target_height = 1920
 
-def finalize_video(input_file, output_file, index, fps, project_folder, final_folder):
-    """Mux audio and video."""
-    audio_file = os.path.join(project_folder, "cuts", f"output-audio-{index}.aac")
-    subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", input_file, "-vn", "-acodec", "copy", audio_file], 
-                   check=False, capture_output=True)
-
-    if os.path.exists(audio_file) and os.path.getsize(audio_file) > 0:
-        final_output = os.path.join(final_folder, f"final-output{str(index).zfill(3)}_processed.mp4")
         encoder_name, encoder_preset = get_best_encoder()
+
+        # Use FFmpeg Pipe instead of cv2.VideoWriter to avoid OpenCV backend errors
+        ffmpeg_cmd = [
+            'ffmpeg', '-y', '-loglevel', 'error', '-hide_banner', '-stats',
+            '-f', 'rawvideo',
+            '-vcodec', 'rawvideo',
+            '-s', f'{target_width}x{target_height}',
+            '-pix_fmt', 'bgr24',
+            '-r', str(fps),
+            '-i', '-',
+            '-c:v', encoder_name,
+            '-preset', encoder_preset,
+            '-pix_fmt', 'yuv420p',
+            output_file
+        ]
+
+        # If using hardware encoder, we might want to set bitrate to ensure quality
+        if "nvenc" in encoder_name or "amf" in encoder_name:
+             ffmpeg_cmd.extend(["-b:v", "5M"])
+
+        process = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
+
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            if no_face_mode == "zoom":
+                 result = crop_center_zoom(frame)
+            else:
+                 result = resize_with_padding(frame)
+
+            try:
+                # Write raw bytes to ffmpeg stdin
+                process.stdin.write(result.tobytes())
+            except Exception as e:
+                print(f"Error writing frame to ffmpeg pipe: {e}")
+                pass
+
+
+
+        cap.release()
+        process.stdin.close()
+        process.wait()
+
+        finalize_video(input_file, output_file, index, fps, project_folder, final_folder, timing_info=timing)
+
+def finalize_video(input_file, output_file, index, fps, project_folder, final_folder, timing_info=None):
+    """Mux audio and video while preserving container PTS offsets."""
+    timing = timing_info if timing_info is not None else _probe_media_timing(input_file)
+    has_audio = timing.get("has_audio") if isinstance(timing, dict) else None
+    v_offset, a_offset = _compute_av_offsets(timing)
+
+    final_output = os.path.join(final_folder, f"final-output{str(index).zfill(3)}_processed.mp4")
+    encoder_name, encoder_preset = get_best_encoder()
+
+    if has_audio is False:
         command = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-stats",
             "-i", output_file,
-            "-i", audio_file,
+            "-an",
             "-c:v", encoder_name, "-preset", encoder_preset, "-b:v", "5M",
-            "-c:a", "aac", "-b:a", "192k",
-            "-r", str(fps),
-            final_output
+            "-pix_fmt", "yuv420p",
+            final_output,
         ]
-        try:
-            subprocess.run(command, check=True) #, capture_output=True)
-            print(f"Final file generated: {final_output}")
-            try:
-                os.remove(audio_file)
-                os.remove(output_file) 
-            except:
-                pass
-        except subprocess.CalledProcessError as e:
-            print(f"Error muxing: {e}")
+    elif has_audio is True:
+        command = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-stats"]
+        if v_offset >= 0.001:
+            command.extend(["-itsoffset", f"{v_offset:.6f}"])
+        af_filter = (
+            f"asetpts=PTS-STARTPTS+{a_offset:.6f}/TB,aresample=async=1:first_pts=0"
+            if a_offset >= 0.001
+            else "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0"
+        )
+        command.extend([
+            "-i", output_file,
+            "-i", input_file,
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-c:v", encoder_name, "-preset", encoder_preset, "-b:v", "5M",
+            "-pix_fmt", "yuv420p",
+            "-af", af_filter,
+            "-c:a", "aac", "-b:a", "192k",
+            final_output,
+        ])
     else:
-        print(f"Warning: No audio extracted for {input_file}")
+        command = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-stats",
+            "-i", output_file,
+            "-i", input_file,
+            "-map", "0:v:0",
+            "-map", "1:a:0?",
+            "-c:v", encoder_name, "-preset", encoder_preset, "-b:v", "5M",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k",
+            final_output,
+        ]
+
+    try:
+        subprocess.run(command, check=True)
+        print(f"Final file generated: {final_output}")
+        try:
+            os.remove(output_file)
+        except Exception:
+            pass
+    except subprocess.CalledProcessError as e:
+        print(f"Error muxing: {e}")
 
 
 def calculate_mouth_ratio(landmarks):
@@ -227,37 +497,213 @@ def calculate_mouth_ratio(landmarks):
     
     return h / w
 
-def generate_short_mediapipe(input_file, output_file, index, face_mode, project_folder, final_folder, face_detection, face_mesh, pose, detection_period=None, no_face_mode="padding"):
+def generate_short_mediapipe(input_file, output_file, index, face_mode, project_folder, final_folder, face_detection, face_mesh, pose, detection_period=None, no_face_mode="padding", _preprocessed_input=None, _media_timing=None):
     try:
-        cap = cv2.VideoCapture(input_file)
-        if not cap.isOpened():
-            print(f"Error opening video: {input_file}")
+        prep_ctx = (
+            _prepared_cfr_source(input_file, index, final_folder, timing=_media_timing)
+            if _preprocessed_input is None
+            else contextlib.nullcontext((_preprocessed_input, _media_timing))
+        )
+        with prep_ctx as (capture_path, timing):
+            if timing is None and _preprocessed_input is not None:
+                timing = _probe_media_timing(input_file)
+
+            cap = cv2.VideoCapture(capture_path)
+            if not cap.isOpened():
+                print(f"Error opening video: {capture_path}")
+                return
+
+            fps = _sanitize_fps(cap.get(cv2.CAP_PROP_FPS), timing)
+            frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            
+            fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+            out = cv2.VideoWriter(output_file, fourcc, fps, (1080, 1920))
+
+            next_detection_frame = 0
+            current_interval = int(5 * fps) # Initial guess
+
+            # Initial Interval Logic if predefined
+
+            if detection_period is not None:
+                 current_interval = max(1, int(detection_period * fps))
+            elif face_mode == "2":
+                 current_interval = int(1.0 * fps)
+            
+            last_detected_faces = None
+            last_frame_face_positions = None
+            last_success_frame = -1000
+            max_frames_without_detection = int(3.0 * fps) # 3 seconds timeout
+
+            transition_duration = int(fps)
+            transition_frames = []
+
+            for frame_index in range(total_frames):
+                ret, frame = cap.read()
+                if not ret or frame is None:
+                    break
+
+                if frame_index >= next_detection_frame:
+                    # Detect ALL faces (up to 2 in our implementation)
+                    detections = detect_face_or_body_two_faces(frame, face_detection, face_mesh, pose)
+                    
+                    # Dynamic Logic
+                    target_faces = 1
+                    if face_mode == "2":
+                        target_faces = 2
+                    elif face_mode == "auto":
+                        if detections and len(detections) >= 2:
+                            target_faces = 2
+                        else:
+                            target_faces = 1
+                    
+                    # Filter detections based on target
+                    current_detections = []
+                    if detections:
+                        # Sort detections by approximate Area (w*h) descending to pick main faces first
+                        detections.sort(key=lambda s: s[2] * s[3], reverse=True)
+                        
+                        if len(detections) >= target_faces:
+                            current_detections = detections[:target_faces]
+                        elif len(detections) > 0:
+                            # Fallback
+                            current_detections = detections[:1] 
+                            target_faces = 1 
+                        
+                        # Apply Consistency Check (Proximity)
+                        if target_faces == 2 and len(current_detections) == 2:
+                             if last_detected_faces is not None and len(last_detected_faces) == 2:
+                                 current_detections = sort_by_proximity(current_detections, last_detected_faces, get_center_rect)
+                    
+                    # Check for stability/lookahead could go here but skipping for brevity unless requested.
+                    
+                    if current_detections and len(current_detections) == target_faces:
+                        if last_frame_face_positions is not None:
+                            start_faces = np.array(last_frame_face_positions)
+                            end_faces = np.array(current_detections)
+                            try:
+                                transition_frames = np.linspace(start_faces, end_faces, transition_duration, dtype=int)
+                            except Exception as e:
+                                # Fallback if shapes mismatch unexpectedly
+                                transition_frames = []
+                        else:
+                            transition_frames = []
+                        last_detected_faces = current_detections
+                        last_success_frame = frame_index
+                    else:
+                        pass
+                    
+                    # Update next detection frame
+                    step = 5
+                    
+                    if detection_period is not None:
+                        if isinstance(detection_period, dict):
+                             # If we are targeting 2 faces, we use '2' interval, else '1'
+                             key = str(target_faces)
+                             val = detection_period.get(key, detection_period.get('1', 0.2))
+                             step = max(1, int(val * fps))
+                        else:
+                             step = max(1, int(detection_period * fps))
+                    elif target_faces == 2:
+                        step = int(1.0 * fps)
+                    else:
+                        step = int(5) # 5 frames for 1 face
+                    
+                    next_detection_frame = frame_index + step
+
+                if len(transition_frames) > 0:
+                    current_faces = transition_frames[0]
+                    transition_frames = transition_frames[1:]
+                elif last_detected_faces is not None and (frame_index - last_success_frame) <= max_frames_without_detection:
+                    current_faces = last_detected_faces
+                else:
+                    if no_face_mode == "zoom":
+                        result = crop_center_zoom(frame)
+                    else:
+                        result = resize_with_padding(frame)
+                    coordinate_log.append({"frame": frame_index, "faces": []})
+                    out.write(result)
+                    continue
+
+                last_frame_face_positions = current_faces
+
+                if hasattr(current_faces, '__len__') and len(current_faces) == 2:
+                     result = crop_and_resize_two_faces(frame, current_faces)
+                else:
+                     # Ensure it's list of tuples or single tuple? current_faces is list of tuples from detection
+                     # If 1 face: [ (x,y,w,h) ]
+                     if hasattr(current_faces, '__len__') and len(current_faces) > 0:
+                         f = current_faces[0]
+                         result = crop_and_resize_single_face(frame, f)
+                     else:
+                         if no_face_mode == "zoom":
+                             result = crop_center_zoom(frame)
+                         else:
+                             result = resize_with_padding(frame)
+                
+                out.write(result)
+
+            cap.release()
+            out.release()
+            
+            finalize_video(input_file, output_file, index, fps, project_folder, final_folder, timing_info=timing)
+
+    except Exception as e:
+        print(f"Error in MediaPipe processing: {e}")
+        raise e # Rethrow to trigger fallback
+
+def generate_short_haar(input_file, output_file, index, project_folder, final_folder, detection_period=None, no_face_mode="padding", _preprocessed_input=None, _media_timing=None):
+    """Face detection using OpenCV Haar Cascades."""
+    print(f"Processing (Haar Cascade): {input_file}")
+    
+    prep_ctx = (
+        _prepared_cfr_source(input_file, index, final_folder, timing=_media_timing)
+        if _preprocessed_input is None
+        else contextlib.nullcontext((_preprocessed_input, _media_timing))
+    )
+    with prep_ctx as (capture_path, timing):
+        if timing is None and _preprocessed_input is not None:
+            timing = _probe_media_timing(input_file)
+
+        # Load Haar Cascade
+        cascade_path = cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
+        face_cascade = cv2.CascadeClassifier(cascade_path)
+        if face_cascade.empty():
+            print("Error: Could not load Haar Cascade XML. Falling back to center crop.")
+            generate_short_fallback(
+                input_file,
+                output_file,
+                index,
+                project_folder,
+                final_folder,
+                no_face_mode=no_face_mode,
+                _preprocessed_input=capture_path,
+                _media_timing=timing,
+            )
             return
 
-        fps = cap.get(cv2.CAP_PROP_FPS)
-        frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        cap = cv2.VideoCapture(capture_path)
+        if not cap.isOpened():
+            print(f"Error opening video: {capture_path}")
+            return
+
+        fps = _sanitize_fps(cap.get(cv2.CAP_PROP_FPS), timing)
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         
         fourcc = cv2.VideoWriter_fourcc(*'mp4v')
         out = cv2.VideoWriter(output_file, fourcc, fps, (1080, 1920))
-
-        next_detection_frame = 0
-        current_interval = int(5 * fps) # Initial guess
-
-        # Initial Interval Logic if predefined
-
-        if detection_period is not None:
-             current_interval = max(1, int(detection_period * fps))
-        elif face_mode == "2":
-             current_interval = int(1.0 * fps)
         
+        # Logic copied from generate_short_mediapipe
+        detection_interval = int(2 * fps) # Default check every 2 seconds
+        if detection_period is not None:
+            detection_interval = max(1, int(detection_period * fps))
         last_detected_faces = None
         last_frame_face_positions = None
         last_success_frame = -1000
-        max_frames_without_detection = int(3.0 * fps) # 3 seconds timeout
+        max_frames_without_detection = int(3.0 * fps)
 
-        transition_duration = int(fps)
+        transition_duration = int(fps) # 1 second smooth transition
         transition_frames = []
 
         for frame_index in range(total_frames):
@@ -265,72 +711,554 @@ def generate_short_mediapipe(input_file, output_file, index, face_mode, project_
             if not ret or frame is None:
                 break
 
-            if frame_index >= next_detection_frame:
-                # Detect ALL faces (up to 2 in our implementation)
-                detections = detect_face_or_body_two_faces(frame, face_detection, face_mesh, pose)
+            if frame_index % detection_interval == 0:
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                faces = face_cascade.detectMultiScale(gray, 1.1, 4)
                 
-                # Dynamic Logic
+                detections = []
+                if len(faces) > 0:
+                    # Pick largest face
+                    largest_face = max(faces, key=lambda f: f[2] * f[3])
+                    # Ensure int type
+                    detections = [tuple(map(int, largest_face))]
+
+                if detections:
+                    if last_frame_face_positions is not None:
+                        # Simple linear interpolation for smoothing
+                        start_faces = np.array(last_frame_face_positions)
+                        end_faces = np.array(detections)
+                        
+                        # Generate transition frames
+                        steps = transition_duration
+                        transition_frames = []
+                        for s in range(steps):
+                            t = (s + 1) / steps
+                            interp = (1 - t) * start_faces + t * end_faces
+                            transition_frames.append(interp.astype(int).tolist()) # Convert back to list of lists/tuples
+                    else:
+                        transition_frames = []
+                    last_detected_faces = detections
+                    last_success_frame = frame_index
+                else:
+                    pass
+
+            if len(transition_frames) > 0:
+                current_faces = transition_frames[0]
+                transition_frames = transition_frames[1:]
+            elif last_detected_faces is not None and (frame_index - last_success_frame) <= max_frames_without_detection:
+                current_faces = last_detected_faces
+            else:
+                # No face detected for a while -> Center/Padding fallback
+                if no_face_mode == "zoom":
+                    result = crop_center_zoom(frame)
+                else:
+                    result = resize_with_padding(frame)
+                out.write(result)
+                continue
+
+            last_frame_face_positions = current_faces
+            # haar detections are list containing one tuple (x,y,w,h)
+            # current_faces is list of one tuple
+            if isinstance(current_faces, list):
+                 face_bbox = current_faces[0]
+            else:
+                 face_bbox = current_faces # Should be handled
+
+            result = crop_and_resize_single_face(frame, face_bbox)
+            out.write(result)
+
+        cap.release()
+        out.release()
+        
+        finalize_video(input_file, output_file, index, fps, project_folder, final_folder, timing_info=timing)
+
+def generate_short_insightface(input_file, output_file, index, project_folder, final_folder, face_mode="auto", detection_period=None, filter_threshold=0.35, two_face_threshold=0.60, confidence_threshold=0.30, dead_zone=40, focus_active_speaker=False, active_speaker_mar=0.03, active_speaker_score_diff=1.5, include_motion=False, active_speaker_motion_deadzone=3.0, active_speaker_motion_sensitivity=0.05, active_speaker_decay=2.0, no_face_mode="padding", _preprocessed_input=None, _media_timing=None):
+    """Face detection using InsightFace (SOTA)."""
+    print(f"Processing (InsightFace): {input_file} | Mode: {face_mode}")
+    
+    prep_ctx = (
+        _prepared_cfr_source(input_file, index, final_folder, timing=_media_timing)
+        if _preprocessed_input is None
+        else contextlib.nullcontext((_preprocessed_input, _media_timing))
+    )
+    with prep_ctx as (capture_path, timing):
+        if timing is None and _preprocessed_input is not None:
+            timing = _probe_media_timing(input_file)
+
+        cap = cv2.VideoCapture(capture_path)
+        if not cap.isOpened():
+            print(f"Error opening video: {capture_path}")
+            return
+
+        fps = _sanitize_fps(cap.get(cv2.CAP_PROP_FPS), timing)
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    
+        # Using mp4v for container, but final mux will fix encoding
+        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+        out = cv2.VideoWriter(output_file, fourcc, fps, (1080, 1920))
+    
+        # Dynamic Interval Logic
+        next_detection_frame = 0
+    
+        last_detected_faces = None
+        last_frame_face_positions = None
+        last_success_frame = -1000
+        max_frames_without_detection = int(3.0 * fps) # 3 seconds timeout
+
+        transition_duration = 4 # Smooth transition over 4 frames (almost continuous)
+        transition_frames = []
+
+        # Current state of face mode (1 or 2)
+        # If auto, we decide per detection interval
+        current_num_faces_state = 1
+        if face_mode == "2":
+            current_num_faces_state = 2
+
+        frame_1_face_count = 0
+        frame_2_face_count = 0
+
+        buffered_frame = None
+    
+        # Timeline tracking: list of (frame_index, mode_str)
+        # We will compress this later.
+        timeline_frames = [] # Store mode for *every written frame* or at least detection points
+    
+        timeline_frames = [] # Store mode for *every written frame* or at least detection points
+        coordinate_log = [] # Store raw face coordinates frame-by-frame
+    
+        # For Active Speaker Logic
+        # Map of "Face ID" to activity score?
+        # Since we don't have ID tracker, we blindly assign score to faces based on proximity to previous frame
+        # A list of dictionaries: [{'center': (x,y), 'activity': score}, ...]
+        faces_activity_state = [] 
+    
+        for frame_index in range(total_frames):
+            if buffered_frame is not None:
+                 frame = buffered_frame
+                 ret = True
+                 buffered_frame = None
+            else:
+                 ret, frame = cap.read()
+
+            if not ret or frame is None:
+                break
+
+            if frame_index >= next_detection_frame and len(transition_frames) == 0:
+                # Detect faces
+                faces = detect_faces_insightface(frame)
+                if faces:
+                    scores = [f"{f.get('det_score',0):.2f}" for f in faces]
+                    print(f"DEBUG: Frame {frame_index} | Raw Faces: {len(faces)} | Scores: {scores}")
+                else:
+                    pass # print(f"DEBUG: Frame {frame_index} | No Raw Faces")
+
+                # --- ACTIVITY / SPEAKER DETECTION ---
+                # (Feature currently disabled for stability - relying on simple size checks)
+                last_raw_faces = faces 
+                # ------------------------------------
+
+                # --- INTELLIGENT FILTERING ---
+                valid_faces = []
+                if faces:
+                    # 1. Filter by confidence (Using user threshold)
+                    faces = [f for f in faces if f.get('det_score', 0) > confidence_threshold]
+                
+                    if faces:
+                        # Pre-calculate areas and SPEAKER SCORE
+                        for f in faces:
+                            w = f['bbox'][2] - f['bbox'][0]
+                            h = f['bbox'][3] - f['bbox'][1]
+                            f['area'] = w * h
+                            f['center'] = ((f['bbox'][0] + f['bbox'][2]) / 2, (f['bbox'][1] + f['bbox'][3]) / 2)
+                        
+                            act = f.get('activity', 0)
+                            f['effective_area'] = f['area'] * (1.0 + (act * 0.05))
+
+                        # Find largest face
+                        max_area = max(f['area'] for f in faces)
+                    
+                        # 2. Relative Size Filter
+                        valid_faces = [f for f in faces if f['area'] > (filter_threshold * max_area)]
+                    
+                        if len(valid_faces) < len(faces):
+                            print(f"DEBUG: Filtered {len(faces)-len(valid_faces)} small faces. Max Area: {max_area}. Filter Thresh: {filter_threshold}")
+                    
+                        faces = valid_faces
+            
+                # --- ACTIVE SPEAKER UPDATE ---
+                if faces:
+                    # 1. Update activity scores for current faces
+                    # Simple matching to previous state
+                    current_state_map = []
+                
+                    for f in faces:
+                        # Calculate instantaneous openness
+                        mar = 0
+                        if 'landmark_3d_68' in f:
+                            mar = calculate_mouth_ratio(f['landmark_3d_68'])
+                        elif 'landmark_2d_106' in f:
+                            # Fallback or Todo: map 106 to 68 approximate
+                            # 106 indices: 52-71 are lips.
+                            # Inner roughly 64-71?
+                            # Let's rely on 3d_68 which is standard in buffalo_l
+                            pass
+                    
+                        f['mouth_ratio'] = mar
+                        # Heuristic: Ratio > 0.05 implies openish, > 0.1 talk.
+                        # Adjust thresholds: 0.03 is common for closed mouth, 0.05 is starting to open.
+                    
+                        # Log raw MAR for debugging
+                        # print(f"DEBUG: Frame {frame_index} Face {i} MAR: {mar:.4f}")
+                    
+                        is_talking = 1.0 if mar > active_speaker_mar else 0.0 
+                    
+
+                # --- CROWD MODE LOGIC ---
+                # If too many faces, don't even try to track. Fallback to No-Face logic (Zoom/Padding)
+                CROWD_THRESHOLD = 7 
+                # FIX: Use last_raw_faces (before size filtering) so we count background people too!
+                is_crowd = len(last_raw_faces) >= CROWD_THRESHOLD
+                if is_crowd:
+                    print(f"DEBUG: Crowd Mode Active! {len(faces)} faces >= {CROWD_THRESHOLD}. Triggering Fallback (No Face Mode).")
+                    faces = [] 
+                    valid_faces = [] # CAUTION: Must clear strict backup too!
+                    # FORCE RESET HISTORY so it doesn't "stick" to the last face found
+                    last_detected_faces = None
+                    transition_frames = []
+                    faces_activity_state = [] 
+                    zoom_ema_bbox = None # Reset smoothing too
+                # ---------------------------
+
+                # Update Activity State - Two Pass for Global Motion Compensation
+                if focus_active_speaker and faces:
+                    # Pass 1: Global Motion (Camera Shake) Calculation
+                    # We calculate motion for ALL confident faces (before size filtering) to get best global estimate
+                    raw_motions = []
+                
+                    # First, ensure we have a temporary mapping of current faces to history
+                    # We do this non-destructively just to get motion values
+                    for f in faces:
+                        my_c = f['center']
+                        best_dist = 9999
+                        if faces_activity_state:
+                             for old_s in faces_activity_state:
+                                 old_c = old_s['center']
+                                 dist = np.sqrt((my_c[0]-old_c[0])**2 + (my_c[1]-old_c[1])**2)
+                                 if dist < best_dist:
+                                     best_dist = dist
+                    
+                        if best_dist < 200:
+                            f['_raw_motion'] = best_dist
+                        else:
+                            f['_raw_motion'] = 0.0
+                    
+                        if include_motion:
+                            raw_motions.append(f['_raw_motion'])
+
+                    global_motion = 0.0
+                    if include_motion and len(raw_motions) >= 2:
+                        global_motion = min(raw_motions)
+
+                    # Pass 2: Update Scores for ALL faces
+                    current_state_map = []
+                    for f in faces:
+                         # Helper: Is talking?
+                         is_talking = f.get('mouth_ratio', 0) > active_speaker_mar
+                     
+                         # Calculate Compensated Motion
+                         motion_bonus = 0.0
+                         if include_motion and faces_activity_state:
+                             comp_motion = max(0.0, f.get('_raw_motion', 0.0) - global_motion)
+                             f['motion_val'] = comp_motion # Store for debug
+                         
+                             if comp_motion > active_speaker_motion_deadzone:
+                                  motion_bonus = min(2.5, (comp_motion - active_speaker_motion_deadzone) * active_speaker_motion_sensitivity)
+                         else:
+                            f['motion_val'] = 0.0
+                     
+                         # Accumulate Score
+                         matched_score = 0.0
+                     
+                         # Re-find match to update history
+                         my_c = f['center']
+                         best_dist = 9999
+                         best_idx = -1
+                         if faces_activity_state:
+                             for i, old_s in enumerate(faces_activity_state):
+                                 old_c = old_s['center']
+                                 dist = np.sqrt((my_c[0]-old_c[0])**2 + (my_c[1]-old_c[1])**2)
+                                 if dist < best_dist:
+                                     best_dist = dist
+                                     best_idx = i
+                     
+                         if best_idx != -1 and best_dist < 200:
+                             old_val = faces_activity_state[best_idx]['activity']
+                             change = -abs(active_speaker_decay)
+                             if is_talking:
+                                 change = 1.5
+                         
+                             new_val = old_val + change + motion_bonus
+                             # Increased cap to 20.0 to allow motion differences to separate two 'talking' faces
+                             matched_score = max(0.0, min(20.0, new_val))
+                         else:
+                             matched_score = 1.0 if is_talking else 0.0
+                     
+                         f['activity_score'] = matched_score
+                         current_state_map.append({'center': f['center'], 'activity': matched_score})
+                 
+                    faces_activity_state = current_state_map
+                else:
+                    faces_activity_state = []
+
+                faces = valid_faces
+            
+                # Decide 1 or 2 faces
                 target_faces = 1
                 if face_mode == "2":
                     target_faces = 2
                 elif face_mode == "auto":
-                    if detections and len(detections) >= 2:
-                        target_faces = 2
+                    if len(faces) >= 2:
+                        # Default decision variable
+                        decided = False
+                    
+                        if focus_active_speaker:
+                             # EXPERIMENTAL: Decide based on activity
+                             f1 = faces[0]
+                             f2 = faces[1]
+                             score1 = f1.get('activity_score', 0)
+                             score2 = f2.get('activity_score', 0)
+                         
+                             y1 = f1['center'][1]
+                             y2 = f2['center'][1]
+                             pos1 = "Top" if y1 < y2 else "Bottom"
+                             pos2 = "Top" if y2 < y1 else "Bottom"
+                         
+                             # Debug Active Speaker
+                             print(f"DEBUG: Frame {frame_index} | {pos1} (MAR: {f1.get('mouth_ratio',0):.3f}, Mov: {f1.get('motion_val',0):.1f}, Score: {score1:.1f}) | {pos2} (MAR: {f2.get('mouth_ratio',0):.3f}, Mov: {f2.get('motion_val',0):.1f}, Score: {score2:.1f})")
+
+
+                             # If one is clearly dominant active speaker
+                             # Lower threshold to make it more sensitive?
+                             # Score difference > 2.0 (approx 2-3 frames of talking difference vs silence)
+                             diff = abs(score1 - score2)
+                             # Check strict dominance first
+                             if diff > active_speaker_score_diff:
+                                 # Pick the winner
+                                 target_faces = 1
+                                 decided = True
+                                 # Ensure the list is sorted by activity so [0] is the winner
+                                 if score2 > score1:
+                                     # Swap ensures [0] is the active one for later 1-face crop logic which takes [0]
+                                     faces = [f2, f1]
+                                 print(f"DEBUG: Active Speaker Focus Triggered! Diff ({diff:.2f}) > Thresh ({active_speaker_score_diff}). Focusing on Face {'2' if score2 > score1 else '1'}.")
+                             
+                             elif score1 > 4.0 and score2 > 4.0:
+                                 # Both talking -> 2 faces
+                                 # Raised threshold to 4.0 to avoid noise triggering split
+                                 target_faces = 2
+                                 decided = True
+                                 print(f"DEBUG: Dual Active Speakers! Both scores > 4.0. Forcing Split Mode.")
+                         
+                             # If scores are low (both silent), fallback to size ratio (decided=False) or force 1 if very silent?
+                             # Let's fallback to size.
+
+                        if not decided:
+                            # Standard Logic: Check relative sizes (effective area)
+                            faces_sorted_temp = sorted(faces, key=lambda f: f.get('effective_area', 0), reverse=True)
+                            largest = faces_sorted_temp[0]['effective_area']
+                            second = faces_sorted_temp[1]['effective_area']
+    
+                            # Two-Face Constraint
+                            if second > (two_face_threshold * largest):
+                                target_faces = 2
+                            else:
+                                target_faces = 1
                     else:
                         target_faces = 1
+            
+                # If no faces found effectively after filter
+                if not faces and not valid_faces:
+                     # Logic ensures faces = valid_faces already
+                     pass
+            
+                # -----------------------------
+            
+                # Fallback Lookahead: If detection fails or partial
+                # But DO NOT look ahead if we are in Crowd Mode (we explicitly wanted 0 faces)
+                if len(faces) < target_faces and not is_crowd:
+                    # Try 1 frame ahead
+                    ret2, frame2 = cap.read()
+                    if ret2 and frame2 is not None:
+                         faces2 = detect_faces_insightface(frame2)
+                     
+                         # --- Apply same filtering to lookahead ---
+                         valid_faces2 = []
+                         if faces2:
+                             faces2 = [f for f in faces2 if f.get('det_score', 0) > 0.50]
+                             if faces2:
+                                 for f in faces2:
+                                     w = f['bbox'][2] - f['bbox'][0]
+                                     h = f['bbox'][3] - f['bbox'][1]
+                                     f['area'] = w * h
+                                     f['center'] = ((f['bbox'][0] + f['bbox'][2]) / 2, (f['bbox'][1] + f['bbox'][3]) / 2)
+                                     f['effective_area'] = f['area'] # Default for lookahead
+                                 max_area2 = max(f['area'] for f in faces2)
+                                 # STRICTER FILTER: threshold of max area
+                                 valid_faces2 = [f for f in faces2 if f['area'] > (filter_threshold * max_area2)]
+                         faces2 = valid_faces2
+                         # ----------------------------------------
+
+
+                         # If lookahead found what we wanted OR found something better than nothing
+                         if len(faces2) >= target_faces:
+                             faces = faces2 # Use lookahead faces for current frame
+                         elif len(faces) == 0 and len(faces2) > 0:
+                             faces = faces2 # Better than nothing
+                         
+                         buffered_frame = frame2 # Store for next iteration
+
+                detections = []
+            
+                if len(faces) >= target_faces:
+                    # --- FACE TRACKING / SORTING ---
+                    # Instead of just Area, we prioritize faces closer to the LAST detected face
+                    # This prevents switching to a background person if sizes are similar
                 
-                # Filter detections based on target
-                current_detections = []
-                if detections:
-                    # Sort detections by approximate Area (w*h) descending to pick main faces first
-                    detections.sort(key=lambda s: s[2] * s[3], reverse=True)
-                    
-                    if len(detections) >= target_faces:
-                        current_detections = detections[:target_faces]
-                    elif len(detections) > 0:
-                        # Fallback
-                        current_detections = detections[:1] 
-                        target_faces = 1 
-                    
-                    # Apply Consistency Check (Proximity)
-                    if target_faces == 2 and len(current_detections) == 2:
-                         if last_detected_faces is not None and len(last_detected_faces) == 2:
-                             current_detections = sort_by_proximity(current_detections, last_detected_faces, get_center_rect)
-                
-                # Check for stability/lookahead could go here but skipping for brevity unless requested.
-                
-                if current_detections and len(current_detections) == target_faces:
-                    if last_frame_face_positions is not None:
-                        start_faces = np.array(last_frame_face_positions)
-                        end_faces = np.array(current_detections)
-                        try:
-                            transition_frames = np.linspace(start_faces, end_faces, transition_duration, dtype=int)
-                        except Exception as e:
-                            # Fallback if shapes mismatch unexpectedly
-                            transition_frames = []
+                    if last_detected_faces is not None and len(last_detected_faces) == target_faces:
+                       # Define score function: High Area is good, Low Distance to old is good.
+                       # But simpler: calculate Intersection over Union (IOU) or Distance to old bbox center
+                   
+                       # We want to match existing slots.
+                       # For 1 face:
+                       if target_faces == 1:
+                           old_center = get_center_bbox(last_detected_faces[0])
+                       
+                           def sort_score(f):
+                               # Distance score (lower is better)
+                               dist = np.sqrt((f['center'][0] - old_center[0])**2 + (f['center'][1] - old_center[1])**2)
+                               # EFFECTIVE Area score (higher is better)
+                               # Weight distance more heavily to keep consistency, but allow activity to swap focus if significant
+                               # normalized score?
+                               return dist - (f['effective_area'] * 0.0001) 
+                       
+                           faces_sorted = sorted(faces, key=sort_score)
+                       else:
+                           # For 2 faces, just sort by effective area for now as proximity sort happens later
+                           faces_sorted = sorted(faces, key=lambda f: f['effective_area'], reverse=True)
                     else:
+                       # No history, sort by effective area
+                       if focus_active_speaker and target_faces == 1:
+                            # Pick the one with highest activity score
+                            faces_sorted = sorted(faces, key=lambda f: f.get('activity_score', 0), reverse=True)
+                       else:
+                            faces_sorted = sorted(faces, key=lambda f: f.get('effective_area', 0), reverse=True)
+                
+                    if target_faces == 2:
+                        # Convert [x1, y1, x2, y2] to (x, y, w, h) logic is later
+                        # Ensure we have 2 faces
+                        f1 = faces_sorted[0]['bbox']
+                        f2 = faces_sorted[1]['bbox']
+                    
+                        if last_detected_faces is not None and len(last_detected_faces) == 2:
+                            detections = sort_by_proximity([f1, f2], last_detected_faces, get_center_bbox)
+                        else:
+                            detections = [f1, f2]
+                        
+                        current_num_faces_state = 2
+                    else:
+                        # 1 face
+                        detections = [faces_sorted[0]['bbox']]
+                        current_num_faces_state = 1
+                else:
+                     # If we wanted 2 but found 1, or wanted 1 found 0
+                     if len(faces) > 0:
+                         # Fallback to 1 face if found at least 1
+                         faces_sorted = sorted(faces, key=lambda f: f['effective_area'], reverse=True)
+                         detections = [faces_sorted[0]['bbox']]
+                         current_num_faces_state = 1
+                     else:
+                         detections = []
+
+                if detections:
+                    # --- STABILIZATION (DEAD ZONE) ---
+                    # Check if movement is small enough to ignore
+                    if last_detected_faces is not None and len(last_detected_faces) == len(detections):
+                        is_stable = True
+                        for i in range(len(detections)):
+                            old_c = get_center_bbox(last_detected_faces[i])
+                            new_c = get_center_bbox(detections[i])
+                            dist = np.sqrt((old_c[0]-new_c[0])**2 + (old_c[1]-new_c[1])**2)
+                        
+                            # Threshold: dead_zone variable (pixels)
+                            # Reduced jitter for talking heads
+                            if dist > dead_zone: 
+                                is_stable = False
+                                break
+                    
+                        if is_stable:
+                            # Keep old position to prevent "shaky cam"
+                            detections = last_detected_faces
+                            # Clear transition logic (snap) or keep it empty
+                            transition_frames = []
+                    # ---------------------------------
+
+                    if last_frame_face_positions is not None and len(last_frame_face_positions) == len(detections):
+                        # Only transition if we decided to MOVE (i.e., not stable)
+                        forced_transition = True
+                        if last_detected_faces is not None and len(detections) == len(last_detected_faces):
+                             # Manual check to avoid numpy ambiguity
+                             arrays_equal = True
+                             for i in range(len(detections)):
+                                 if not np.array_equal(detections[i], last_detected_faces[i]):
+                                     arrays_equal = False
+                                     break
+                             if arrays_equal:
+                                 forced_transition = False
+
+                        if not transition_frames and forced_transition:
+                            # Transition
+                            start_faces = np.array(last_frame_face_positions)
+                            end_faces = np.array(detections)
+                        
+                            steps = transition_duration
+                            transition_frames = []
+                            for s in range(steps):
+                                t = (s + 1) / steps
+                                interp = (1 - t) * start_faces + t * end_faces
+                                transition_frames.append(interp.astype(int).tolist())
+                        
+                            # Optimization removed to avoid "Ambiguous truth value of array" error
+                            # if detections == last_detected_faces: caused crash
+                    
+                    else:
+                        # Reset transition if face count changed or first detect
                         transition_frames = []
-                    last_detected_faces = current_detections
+                    last_detected_faces = detections
                     last_success_frame = frame_index
                 else:
                     pass
-                
-                # Update next detection frame
-                step = 5
-                
+
+
+                # Update next detection frame based on NEW state
+                step = 5 # Default fallback (very fast)
+            
                 if detection_period is not None:
                     if isinstance(detection_period, dict):
-                         # If we are targeting 2 faces, we use '2' interval, else '1'
-                         key = str(target_faces)
-                         val = detection_period.get(key, detection_period.get('1', 0.2))
-                         step = max(1, int(val * fps))
+                        # Period depends on state
+                        key = str(current_num_faces_state) 
+                        # fallback to '1' if key not found (should be there)
+                        val = detection_period.get(key, detection_period.get('1', 0.2)) 
+                        step = max(1, int(val * fps))
                     else:
-                         step = max(1, int(detection_period * fps))
-                elif target_faces == 2:
-                    step = int(1.0 * fps)
+                        # Legacy float support (should not happen with new main.py but good safety)
+                        step = max(1, int(detection_period * fps))
+                elif current_num_faces_state == 2:
+                    step = int(1.0 * fps) # 1s for 2 faces
                 else:
-                    step = int(5) # 5 frames for 1 face
-                
+                    step = 5 # 5 frames for 1 face (~0.16s at 30fps)
+            
                 next_detection_frame = frame_index + step
 
             if len(transition_frames) > 0:
@@ -339,754 +1267,134 @@ def generate_short_mediapipe(input_file, output_file, index, face_mode, project_
             elif last_detected_faces is not None and (frame_index - last_success_frame) <= max_frames_without_detection:
                 current_faces = last_detected_faces
             else:
+                # Fallback for this frame
                 if no_face_mode == "zoom":
                     result = crop_center_zoom(frame)
                 else:
                     result = resize_with_padding(frame)
-                coordinate_log.append({"frame": frame_index, "faces": []})
                 out.write(result)
+                timeline_frames.append((frame_index, "1")) # Fix: Ensure fallback is treated as single face for subs
+            
+                # Fix XML Log sync (Empty faces for fallback)
+                coords_entry = {"frame": frame_index, "src_size": [frame_width, frame_height], "faces": []}
+                coordinate_log.append(coords_entry)
+            
                 continue
 
             last_frame_face_positions = current_faces
-
-            if hasattr(current_faces, '__len__') and len(current_faces) == 2:
-                 result = crop_and_resize_two_faces(frame, current_faces)
+        
+            target_len = len(current_faces)
+        
+            if target_len == 2:
+                 frame_2_face_count += 1
+                 # Convert [x1, y1, x2, y2] to (x, y, w, h)
+                 f1 = current_faces[0]
+                 f2 = current_faces[1]
+                 rect1 = (f1[0], f1[1], f1[2]-f1[0], f1[3]-f1[1])
+                 rect2 = (f2[0], f2[1], f2[2]-f2[0], f2[3]-f2[1])
+                 result = crop_and_resize_two_faces(frame, [rect1, rect2])
+                 timeline_frames.append((frame_index, "2"))
             else:
-                 # Ensure it's list of tuples or single tuple? current_faces is list of tuples from detection
-                 # If 1 face: [ (x,y,w,h) ]
-                 if hasattr(current_faces, '__len__') and len(current_faces) > 0:
-                     f = current_faces[0]
-                     result = crop_and_resize_single_face(frame, f)
-                 else:
-                     if no_face_mode == "zoom":
-                         result = crop_center_zoom(frame)
-                     else:
-                         result = resize_with_padding(frame)
-            
+                 frame_1_face_count += 1
+                 # 1 face
+                 # current_faces[0] is [x1, y1, x2, y2]
+                 result = crop_and_resize_insightface(frame, current_faces[0])
+                 timeline_frames.append((frame_index, "1"))
+             
+            # Capture Coordinates (Frame-by-Frame)
+            coords_entry = {"frame": frame_index, "src_size": [frame_width, frame_height], "faces": []}
+            try:
+                # We want to store [x1, y1, x2, y2, rh] for each face
+                if isinstance(current_faces, (list, tuple)):
+                    processed_faces_log = []
+                    for f in current_faces:
+                        f_list = list(map(int, f[:4])) # Standard bbox
+                        # Calculate rh (relative height)
+                        face_h = f_list[3] - f_list[1]
+                        rh = face_h / float(frame_height)
+                        f_list.append(float(f"{rh:.4f}")) # Append as 5th element
+                        processed_faces_log.append(f_list)
+                    coords_entry["faces"] = processed_faces_log
+                
+                elif isinstance(current_faces, np.ndarray):
+                    # Similar logic for numpy
+                    processed_faces_log = []
+                    for f in current_faces:
+                        f_list = f[:4].astype(int).tolist()
+                        face_h = f_list[3] - f_list[1]
+                        rh = face_h / float(frame_height)
+                        f_list.append(float(f"{rh:.4f}"))
+                        processed_faces_log.append(f_list)
+                    coords_entry["faces"] = processed_faces_log
+            except: pass
+            coordinate_log.append(coords_entry)
+
             out.write(result)
 
         cap.release()
         out.release()
+    
+        # Compress timeline into segments
+        # [(start_time, end_time, mode), ...]
+        compressed_timeline = []
+        if timeline_frames:
+            curr_mode = timeline_frames[0][1]
+            start_f = timeline_frames[0][0]
         
-        finalize_video(input_file, output_file, index, fps, project_folder, final_folder)
-
-    except Exception as e:
-        print(f"Error in MediaPipe processing: {e}")
-        raise e # Rethrow to trigger fallback
-
-def generate_short_haar(input_file, output_file, index, project_folder, final_folder, detection_period=None, no_face_mode="padding"):
-    """Face detection using OpenCV Haar Cascades."""
-    print(f"Processing (Haar Cascade): {input_file}")
-    
-    # Load Haar Cascade
-    cascade_path = cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
-    face_cascade = cv2.CascadeClassifier(cascade_path)
-    if face_cascade.empty():
-        print("Error: Could not load Haar Cascade XML. Falling back to center crop.")
-        generate_short_fallback(input_file, output_file, index, project_folder, final_folder)
-        return
-
-    cap = cv2.VideoCapture(input_file)
-    if not cap.isOpened():
-        print(f"Error opening video: {input_file}")
-        return
-
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    
-    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-    out = cv2.VideoWriter(output_file, fourcc, fps, (1080, 1920))
-    
-    # Logic copied from generate_short_mediapipe
-    detection_interval = int(2 * fps) # Default check every 2 seconds
-    if detection_period is not None:
-        detection_interval = max(1, int(detection_period * fps))
-    last_detected_faces = None
-    last_frame_face_positions = None
-    last_success_frame = -1000
-    max_frames_without_detection = int(3.0 * fps)
-
-    transition_duration = int(fps) # 1 second smooth transition
-    transition_frames = []
-
-    for frame_index in range(total_frames):
-        ret, frame = cap.read()
-        if not ret or frame is None:
-            break
-
-        if frame_index % detection_interval == 0:
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            faces = face_cascade.detectMultiScale(gray, 1.1, 4)
-            
-            detections = []
-            if len(faces) > 0:
-                # Pick largest face
-                largest_face = max(faces, key=lambda f: f[2] * f[3])
-                # Ensure int type
-                detections = [tuple(map(int, largest_face))]
-
-            if detections:
-                if last_frame_face_positions is not None:
-                    # Simple linear interpolation for smoothing
-                    start_faces = np.array(last_frame_face_positions)
-                    end_faces = np.array(detections)
-                    
-                    # Generate transition frames
-                    steps = transition_duration
-                    transition_frames = []
-                    for s in range(steps):
-                        t = (s + 1) / steps
-                        interp = (1 - t) * start_faces + t * end_faces
-                        transition_frames.append(interp.astype(int).tolist()) # Convert back to list of lists/tuples
-                else:
-                    transition_frames = []
-                last_detected_faces = detections
-                last_success_frame = frame_index
-            else:
-                pass
-
-        if len(transition_frames) > 0:
-            current_faces = transition_frames[0]
-            transition_frames = transition_frames[1:]
-        elif last_detected_faces is not None and (frame_index - last_success_frame) <= max_frames_without_detection:
-            current_faces = last_detected_faces
-        else:
-            # No face detected for a while -> Center/Padding fallback
-            if no_face_mode == "zoom":
-                result = crop_center_zoom(frame)
-            else:
-                result = resize_with_padding(frame)
-            out.write(result)
-            continue
-
-        last_frame_face_positions = current_faces
-        # haar detections are list containing one tuple (x,y,w,h)
-        # current_faces is list of one tuple
-        if isinstance(current_faces, list):
-             face_bbox = current_faces[0]
-        else:
-             face_bbox = current_faces # Should be handled
-
-        result = crop_and_resize_single_face(frame, face_bbox)
-        out.write(result)
-
-    cap.release()
-    out.release()
-    
-    finalize_video(input_file, output_file, index, fps, project_folder, final_folder)
-
-    finalize_video(input_file, output_file, index, fps, project_folder, final_folder)
-
-    finalize_video(input_file, output_file, index, fps, project_folder, final_folder)
-
-def generate_short_insightface(input_file, output_file, index, project_folder, final_folder, face_mode="auto", detection_period=None, filter_threshold=0.35, two_face_threshold=0.60, confidence_threshold=0.30, dead_zone=40, focus_active_speaker=False, active_speaker_mar=0.03, active_speaker_score_diff=1.5, include_motion=False, active_speaker_motion_deadzone=3.0, active_speaker_motion_sensitivity=0.05, active_speaker_decay=2.0, no_face_mode="padding"):
-    """Face detection using InsightFace (SOTA)."""
-    print(f"Processing (InsightFace): {input_file} | Mode: {face_mode}")
-    
-    cap = cv2.VideoCapture(input_file)
-    if not cap.isOpened():
-        print(f"Error opening video: {input_file}")
-        return
-
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    
-    # Using mp4v for container, but final mux will fix encoding
-    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-    out = cv2.VideoWriter(output_file, fourcc, fps, (1080, 1920))
-    
-    # Dynamic Interval Logic
-    next_detection_frame = 0
-    
-    last_detected_faces = None
-    last_frame_face_positions = None
-    last_success_frame = -1000
-    max_frames_without_detection = int(3.0 * fps) # 3 seconds timeout
-
-    transition_duration = 4 # Smooth transition over 4 frames (almost continuous)
-    transition_frames = []
-
-    # Current state of face mode (1 or 2)
-    # If auto, we decide per detection interval
-    current_num_faces_state = 1
-    if face_mode == "2":
-        current_num_faces_state = 2
-
-    frame_1_face_count = 0
-    frame_2_face_count = 0
-
-    buffered_frame = None
-    
-    # Timeline tracking: list of (frame_index, mode_str)
-    # We will compress this later.
-    timeline_frames = [] # Store mode for *every written frame* or at least detection points
-    
-    timeline_frames = [] # Store mode for *every written frame* or at least detection points
-    coordinate_log = [] # Store raw face coordinates frame-by-frame
-    
-    # For Active Speaker Logic
-    # Map of "Face ID" to activity score?
-    # Since we don't have ID tracker, we blindly assign score to faces based on proximity to previous frame
-    # A list of dictionaries: [{'center': (x,y), 'activity': score}, ...]
-    faces_activity_state = [] 
-    
-    for frame_index in range(total_frames):
-        if buffered_frame is not None:
-             frame = buffered_frame
-             ret = True
-             buffered_frame = None
-        else:
-             ret, frame = cap.read()
-
-        if not ret or frame is None:
-            break
-
-        if frame_index >= next_detection_frame and len(transition_frames) == 0:
-            # Detect faces
-            faces = detect_faces_insightface(frame)
-            if faces:
-                scores = [f"{f.get('det_score',0):.2f}" for f in faces]
-                print(f"DEBUG: Frame {frame_index} | Raw Faces: {len(faces)} | Scores: {scores}")
-            else:
-                pass # print(f"DEBUG: Frame {frame_index} | No Raw Faces")
-
-            # --- ACTIVITY / SPEAKER DETECTION ---
-            # (Feature currently disabled for stability - relying on simple size checks)
-            last_raw_faces = faces 
-            # ------------------------------------
-
-            # --- INTELLIGENT FILTERING ---
-            valid_faces = []
-            if faces:
-                # 1. Filter by confidence (Using user threshold)
-                faces = [f for f in faces if f.get('det_score', 0) > confidence_threshold]
-                
-                if faces:
-                    # Pre-calculate areas and SPEAKER SCORE
-                    for f in faces:
-                        w = f['bbox'][2] - f['bbox'][0]
-                        h = f['bbox'][3] - f['bbox'][1]
-                        f['area'] = w * h
-                        f['center'] = ((f['bbox'][0] + f['bbox'][2]) / 2, (f['bbox'][1] + f['bbox'][3]) / 2)
-                        
-                        act = f.get('activity', 0)
-                        f['effective_area'] = f['area'] * (1.0 + (act * 0.05))
-
-                    # Find largest face
-                    max_area = max(f['area'] for f in faces)
-                    
-                    # 2. Relative Size Filter
-                    valid_faces = [f for f in faces if f['area'] > (filter_threshold * max_area)]
-                    
-                    if len(valid_faces) < len(faces):
-                        print(f"DEBUG: Filtered {len(faces)-len(valid_faces)} small faces. Max Area: {max_area}. Filter Thresh: {filter_threshold}")
-                    
-                    faces = valid_faces
-            
-            # --- ACTIVE SPEAKER UPDATE ---
-            if faces:
-                # 1. Update activity scores for current faces
-                # Simple matching to previous state
-                current_state_map = []
-                
-                for f in faces:
-                    # Calculate instantaneous openness
-                    mar = 0
-                    if 'landmark_3d_68' in f:
-                        mar = calculate_mouth_ratio(f['landmark_3d_68'])
-                    elif 'landmark_2d_106' in f:
-                        # Fallback or Todo: map 106 to 68 approximate
-                        # 106 indices: 52-71 are lips.
-                        # Inner roughly 64-71?
-                        # Let's rely on 3d_68 which is standard in buffalo_l
-                        pass
-                    
-                    f['mouth_ratio'] = mar
-                    # Heuristic: Ratio > 0.05 implies openish, > 0.1 talk.
-                    # Adjust thresholds: 0.03 is common for closed mouth, 0.05 is starting to open.
-                    
-                    # Log raw MAR for debugging
-                    # print(f"DEBUG: Frame {frame_index} Face {i} MAR: {mar:.4f}")
-                    
-                    is_talking = 1.0 if mar > active_speaker_mar else 0.0 
-                    
-
-            # --- CROWD MODE LOGIC ---
-            # If too many faces, don't even try to track. Fallback to No-Face logic (Zoom/Padding)
-            CROWD_THRESHOLD = 7 
-            # FIX: Use last_raw_faces (before size filtering) so we count background people too!
-            is_crowd = len(last_raw_faces) >= CROWD_THRESHOLD
-            if is_crowd:
-                print(f"DEBUG: Crowd Mode Active! {len(faces)} faces >= {CROWD_THRESHOLD}. Triggering Fallback (No Face Mode).")
-                faces = [] 
-                valid_faces = [] # CAUTION: Must clear strict backup too!
-                # FORCE RESET HISTORY so it doesn't "stick" to the last face found
-                last_detected_faces = None
-                transition_frames = []
-                faces_activity_state = [] 
-                zoom_ema_bbox = None # Reset smoothing too
-            # ---------------------------
-
-            # Update Activity State - Two Pass for Global Motion Compensation
-            if focus_active_speaker and faces:
-                # Pass 1: Global Motion (Camera Shake) Calculation
-                # We calculate motion for ALL confident faces (before size filtering) to get best global estimate
-                raw_motions = []
-                
-                # First, ensure we have a temporary mapping of current faces to history
-                # We do this non-destructively just to get motion values
-                for f in faces:
-                    my_c = f['center']
-                    best_dist = 9999
-                    if faces_activity_state:
-                         for old_s in faces_activity_state:
-                             old_c = old_s['center']
-                             dist = np.sqrt((my_c[0]-old_c[0])**2 + (my_c[1]-old_c[1])**2)
-                             if dist < best_dist:
-                                 best_dist = dist
-                    
-                    if best_dist < 200:
-                        f['_raw_motion'] = best_dist
-                    else:
-                        f['_raw_motion'] = 0.0
-                    
-                    if include_motion:
-                        raw_motions.append(f['_raw_motion'])
-
-                global_motion = 0.0
-                if include_motion and len(raw_motions) >= 2:
-                    global_motion = min(raw_motions)
-
-                # Pass 2: Update Scores for ALL faces
-                current_state_map = []
-                for f in faces:
-                     # Helper: Is talking?
-                     is_talking = f.get('mouth_ratio', 0) > active_speaker_mar
-                     
-                     # Calculate Compensated Motion
-                     motion_bonus = 0.0
-                     if include_motion and faces_activity_state:
-                         comp_motion = max(0.0, f.get('_raw_motion', 0.0) - global_motion)
-                         f['motion_val'] = comp_motion # Store for debug
-                         
-                         if comp_motion > active_speaker_motion_deadzone:
-                              motion_bonus = min(2.5, (comp_motion - active_speaker_motion_deadzone) * active_speaker_motion_sensitivity)
-                     else:
-                        f['motion_val'] = 0.0
-                     
-                     # Accumulate Score
-                     matched_score = 0.0
-                     
-                     # Re-find match to update history
-                     my_c = f['center']
-                     best_dist = 9999
-                     best_idx = -1
-                     if faces_activity_state:
-                         for i, old_s in enumerate(faces_activity_state):
-                             old_c = old_s['center']
-                             dist = np.sqrt((my_c[0]-old_c[0])**2 + (my_c[1]-old_c[1])**2)
-                             if dist < best_dist:
-                                 best_dist = dist
-                                 best_idx = i
-                     
-                     if best_idx != -1 and best_dist < 200:
-                         old_val = faces_activity_state[best_idx]['activity']
-                         change = -abs(active_speaker_decay)
-                         if is_talking:
-                             change = 1.5
-                         
-                         new_val = old_val + change + motion_bonus
-                         # Increased cap to 20.0 to allow motion differences to separate two 'talking' faces
-                         matched_score = max(0.0, min(20.0, new_val))
-                     else:
-                         matched_score = 1.0 if is_talking else 0.0
-                     
-                     f['activity_score'] = matched_score
-                     current_state_map.append({'center': f['center'], 'activity': matched_score})
-                 
-                faces_activity_state = current_state_map
-            else:
-                faces_activity_state = []
-
-            faces = valid_faces
-            
-            # Decide 1 or 2 faces
-            target_faces = 1
-            if face_mode == "2":
-                target_faces = 2
-            elif face_mode == "auto":
-                if len(faces) >= 2:
-                    # Default decision variable
-                    decided = False
-                    
-                    if focus_active_speaker:
-                         # EXPERIMENTAL: Decide based on activity
-                         f1 = faces[0]
-                         f2 = faces[1]
-                         score1 = f1.get('activity_score', 0)
-                         score2 = f2.get('activity_score', 0)
-                         
-                         y1 = f1['center'][1]
-                         y2 = f2['center'][1]
-                         pos1 = "Top" if y1 < y2 else "Bottom"
-                         pos2 = "Top" if y2 < y1 else "Bottom"
-                         
-                         # Debug Active Speaker
-                         print(f"DEBUG: Frame {frame_index} | {pos1} (MAR: {f1.get('mouth_ratio',0):.3f}, Mov: {f1.get('motion_val',0):.1f}, Score: {score1:.1f}) | {pos2} (MAR: {f2.get('mouth_ratio',0):.3f}, Mov: {f2.get('motion_val',0):.1f}, Score: {score2:.1f})")
-
-
-                         # If one is clearly dominant active speaker
-                         # Lower threshold to make it more sensitive?
-                         # Score difference > 2.0 (approx 2-3 frames of talking difference vs silence)
-                         diff = abs(score1 - score2)
-                         # Check strict dominance first
-                         if diff > active_speaker_score_diff:
-                             # Pick the winner
-                             target_faces = 1
-                             decided = True
-                             # Ensure the list is sorted by activity so [0] is the winner
-                             if score2 > score1:
-                                 # Swap ensures [0] is the active one for later 1-face crop logic which takes [0]
-                                 faces = [f2, f1]
-                             print(f"DEBUG: Active Speaker Focus Triggered! Diff ({diff:.2f}) > Thresh ({active_speaker_score_diff}). Focusing on Face {'2' if score2 > score1 else '1'}.")
-                             
-                         elif score1 > 4.0 and score2 > 4.0:
-                             # Both talking -> 2 faces
-                             # Raised threshold to 4.0 to avoid noise triggering split
-                             target_faces = 2
-                             decided = True
-                             print(f"DEBUG: Dual Active Speakers! Both scores > 4.0. Forcing Split Mode.")
-                         
-                         # If scores are low (both silent), fallback to size ratio (decided=False) or force 1 if very silent?
-                         # Let's fallback to size.
-
-                    if not decided:
-                        # Standard Logic: Check relative sizes (effective area)
-                        faces_sorted_temp = sorted(faces, key=lambda f: f.get('effective_area', 0), reverse=True)
-                        largest = faces_sorted_temp[0]['effective_area']
-                        second = faces_sorted_temp[1]['effective_area']
-    
-                        # Two-Face Constraint
-                        if second > (two_face_threshold * largest):
-                            target_faces = 2
-                        else:
-                            target_faces = 1
-                else:
-                    target_faces = 1
-            
-            # If no faces found effectively after filter
-            if not faces and not valid_faces:
-                 # Logic ensures faces = valid_faces already
-                 pass
-            
-            # -----------------------------
-            
-            # Fallback Lookahead: If detection fails or partial
-            # But DO NOT look ahead if we are in Crowd Mode (we explicitly wanted 0 faces)
-            if len(faces) < target_faces and not is_crowd:
-                # Try 1 frame ahead
-                ret2, frame2 = cap.read()
-                if ret2 and frame2 is not None:
-                     faces2 = detect_faces_insightface(frame2)
-                     
-                     # --- Apply same filtering to lookahead ---
-                     valid_faces2 = []
-                     if faces2:
-                         faces2 = [f for f in faces2 if f.get('det_score', 0) > 0.50]
-                         if faces2:
-                             for f in faces2:
-                                 w = f['bbox'][2] - f['bbox'][0]
-                                 h = f['bbox'][3] - f['bbox'][1]
-                                 f['area'] = w * h
-                                 f['center'] = ((f['bbox'][0] + f['bbox'][2]) / 2, (f['bbox'][1] + f['bbox'][3]) / 2)
-                                 f['effective_area'] = f['area'] # Default for lookahead
-                             max_area2 = max(f['area'] for f in faces2)
-                             # STRICTER FILTER: threshold of max area
-                             valid_faces2 = [f for f in faces2 if f['area'] > (filter_threshold * max_area2)]
-                     faces2 = valid_faces2
-                     # ----------------------------------------
-
-
-                     # If lookahead found what we wanted OR found something better than nothing
-                     if len(faces2) >= target_faces:
-                         faces = faces2 # Use lookahead faces for current frame
-                     elif len(faces) == 0 and len(faces2) > 0:
-                         faces = faces2 # Better than nothing
-                         
-                     buffered_frame = frame2 # Store for next iteration
-
-            detections = []
-            
-            if len(faces) >= target_faces:
-                # --- FACE TRACKING / SORTING ---
-                # Instead of just Area, we prioritize faces closer to the LAST detected face
-                # This prevents switching to a background person if sizes are similar
-                
-                if last_detected_faces is not None and len(last_detected_faces) == target_faces:
-                   # Define score function: High Area is good, Low Distance to old is good.
-                   # But simpler: calculate Intersection over Union (IOU) or Distance to old bbox center
-                   
-                   # We want to match existing slots.
-                   # For 1 face:
-                   if target_faces == 1:
-                       old_center = get_center_bbox(last_detected_faces[0])
-                       
-                       def sort_score(f):
-                           # Distance score (lower is better)
-                           dist = np.sqrt((f['center'][0] - old_center[0])**2 + (f['center'][1] - old_center[1])**2)
-                           # EFFECTIVE Area score (higher is better)
-                           # Weight distance more heavily to keep consistency, but allow activity to swap focus if significant
-                           # normalized score?
-                           return dist - (f['effective_area'] * 0.0001) 
-                       
-                       faces_sorted = sorted(faces, key=sort_score)
-                   else:
-                       # For 2 faces, just sort by effective area for now as proximity sort happens later
-                       faces_sorted = sorted(faces, key=lambda f: f['effective_area'], reverse=True)
-                else:
-                   # No history, sort by effective area
-                   if focus_active_speaker and target_faces == 1:
-                        # Pick the one with highest activity score
-                        faces_sorted = sorted(faces, key=lambda f: f.get('activity_score', 0), reverse=True)
-                   else:
-                        faces_sorted = sorted(faces, key=lambda f: f.get('effective_area', 0), reverse=True)
-                
-                if target_faces == 2:
-                    # Convert [x1, y1, x2, y2] to (x, y, w, h) logic is later
-                    # Ensure we have 2 faces
-                    f1 = faces_sorted[0]['bbox']
-                    f2 = faces_sorted[1]['bbox']
-                    
-                    if last_detected_faces is not None and len(last_detected_faces) == 2:
-                        detections = sort_by_proximity([f1, f2], last_detected_faces, get_center_bbox)
-                    else:
-                        detections = [f1, f2]
-                        
-                    current_num_faces_state = 2
-                else:
-                    # 1 face
-                    detections = [faces_sorted[0]['bbox']]
-                    current_num_faces_state = 1
-            else:
-                 # If we wanted 2 but found 1, or wanted 1 found 0
-                 if len(faces) > 0:
-                     # Fallback to 1 face if found at least 1
-                     faces_sorted = sorted(faces, key=lambda f: f['effective_area'], reverse=True)
-                     detections = [faces_sorted[0]['bbox']]
-                     current_num_faces_state = 1
-                 else:
-                     detections = []
-
-            if detections:
-                # --- STABILIZATION (DEAD ZONE) ---
-                # Check if movement is small enough to ignore
-                if last_detected_faces is not None and len(last_detected_faces) == len(detections):
-                    is_stable = True
-                    for i in range(len(detections)):
-                        old_c = get_center_bbox(last_detected_faces[i])
-                        new_c = get_center_bbox(detections[i])
-                        dist = np.sqrt((old_c[0]-new_c[0])**2 + (old_c[1]-new_c[1])**2)
-                        
-                        # Threshold: dead_zone variable (pixels)
-                        # Reduced jitter for talking heads
-                        if dist > dead_zone: 
-                            is_stable = False
-                            break
-                    
-                    if is_stable:
-                        # Keep old position to prevent "shaky cam"
-                        detections = last_detected_faces
-                        # Clear transition logic (snap) or keep it empty
-                        transition_frames = []
-                # ---------------------------------
-
-                if last_frame_face_positions is not None and len(last_frame_face_positions) == len(detections):
-                    # Only transition if we decided to MOVE (i.e., not stable)
-                    forced_transition = True
-                    if last_detected_faces is not None and len(detections) == len(last_detected_faces):
-                         # Manual check to avoid numpy ambiguity
-                         arrays_equal = True
-                         for i in range(len(detections)):
-                             if not np.array_equal(detections[i], last_detected_faces[i]):
-                                 arrays_equal = False
-                                 break
-                         if arrays_equal:
-                             forced_transition = False
-
-                    if not transition_frames and forced_transition:
-                        # Transition
-                        start_faces = np.array(last_frame_face_positions)
-                        end_faces = np.array(detections)
-                        
-                        steps = transition_duration
-                        transition_frames = []
-                        for s in range(steps):
-                            t = (s + 1) / steps
-                            interp = (1 - t) * start_faces + t * end_faces
-                            transition_frames.append(interp.astype(int).tolist())
-                        
-                        # Optimization removed to avoid "Ambiguous truth value of array" error
-                        # if detections == last_detected_faces: caused crash
-                    
-                else:
-                    # Reset transition if face count changed or first detect
-                    transition_frames = []
-                last_detected_faces = detections
-                last_success_frame = frame_index
-            else:
-                pass
-
-
-            # Update next detection frame based on NEW state
-            step = 5 # Default fallback (very fast)
-            
-            if detection_period is not None:
-                if isinstance(detection_period, dict):
-                    # Period depends on state
-                    key = str(current_num_faces_state) 
-                    # fallback to '1' if key not found (should be there)
-                    val = detection_period.get(key, detection_period.get('1', 0.2)) 
-                    step = max(1, int(val * fps))
-                else:
-                    # Legacy float support (should not happen with new main.py but good safety)
-                    step = max(1, int(detection_period * fps))
-            elif current_num_faces_state == 2:
-                step = int(1.0 * fps) # 1s for 2 faces
-            else:
-                step = 5 # 5 frames for 1 face (~0.16s at 30fps)
-            
-            next_detection_frame = frame_index + step
-
-        if len(transition_frames) > 0:
-            current_faces = transition_frames[0]
-            transition_frames = transition_frames[1:]
-        elif last_detected_faces is not None and (frame_index - last_success_frame) <= max_frames_without_detection:
-            current_faces = last_detected_faces
-        else:
-            # Fallback for this frame
-            if no_face_mode == "zoom":
-                result = crop_center_zoom(frame)
-            else:
-                result = resize_with_padding(frame)
-            out.write(result)
-            timeline_frames.append((frame_index, "1")) # Fix: Ensure fallback is treated as single face for subs
-            
-            # Fix XML Log sync (Empty faces for fallback)
-            coords_entry = {"frame": frame_index, "src_size": [frame_width, frame_height], "faces": []}
-            coordinate_log.append(coords_entry)
-            
-            continue
-
-        last_frame_face_positions = current_faces
+            for i in range(1, len(timeline_frames)):
+                frame_idx, mode = timeline_frames[i]
+                if mode != curr_mode:
+                    # End current segment
+                    # Convert frame to seconds
+                    end_f = timeline_frames[i-1][0]
+                    compressed_timeline.append({
+                        "start": float(start_f) / fps,
+                        "end": float(end_f) / fps, # or frame_idx / fps for continuity
+                        "mode": curr_mode
+                    })
+                    # Start new
+                    curr_mode = mode
+                    start_f = frame_idx
         
-        target_len = len(current_faces)
-        
-        if target_len == 2:
-             frame_2_face_count += 1
-             # Convert [x1, y1, x2, y2] to (x, y, w, h)
-             f1 = current_faces[0]
-             f2 = current_faces[1]
-             rect1 = (f1[0], f1[1], f1[2]-f1[0], f1[3]-f1[1])
-             rect2 = (f2[0], f2[1], f2[2]-f2[0], f2[3]-f2[1])
-             result = crop_and_resize_two_faces(frame, [rect1, rect2])
-             timeline_frames.append((frame_index, "2"))
-        else:
-             frame_1_face_count += 1
-             # 1 face
-             # current_faces[0] is [x1, y1, x2, y2]
-             result = crop_and_resize_insightface(frame, current_faces[0])
-             timeline_frames.append((frame_index, "1"))
-             
-        # Capture Coordinates (Frame-by-Frame)
-        coords_entry = {"frame": frame_index, "src_size": [frame_width, frame_height], "faces": []}
+            # Add last
+            end_f = timeline_frames[-1][0]
+            compressed_timeline.append({
+                 "start": float(start_f) / fps,
+                 "end": (float(end_f) + 1) / fps,
+                 "mode": curr_mode
+            })
+
+        v_offset, _ = _compute_av_offsets(timing)
+        if v_offset >= 0.001:
+            for seg in compressed_timeline:
+                seg["start"] = round(seg["start"] + v_offset, 6)
+                seg["end"] = round(seg["end"] + v_offset, 6)
+    
+        # Save timeline JSON
+        timeline_file = output_file.replace(".mp4", "_timeline.json")
         try:
-            # We want to store [x1, y1, x2, y2, rh] for each face
-            if isinstance(current_faces, (list, tuple)):
-                processed_faces_log = []
-                for f in current_faces:
-                    f_list = list(map(int, f[:4])) # Standard bbox
-                    # Calculate rh (relative height)
-                    face_h = f_list[3] - f_list[1]
-                    rh = face_h / float(frame_height)
-                    f_list.append(float(f"{rh:.4f}")) # Append as 5th element
-                    processed_faces_log.append(f_list)
-                coords_entry["faces"] = processed_faces_log
-                
-            elif isinstance(current_faces, np.ndarray):
-                # Similar logic for numpy
-                processed_faces_log = []
-                for f in current_faces:
-                    f_list = f[:4].astype(int).tolist()
-                    face_h = f_list[3] - f_list[1]
-                    rh = face_h / float(frame_height)
-                    f_list.append(float(f"{rh:.4f}"))
-                    processed_faces_log.append(f_list)
-                coords_entry["faces"] = processed_faces_log
-        except: pass
-        coordinate_log.append(coords_entry)
+            import json
+            with open(timeline_file, "w") as f:
+                json.dump(compressed_timeline, f)
+            print(f"Timeline saved: {timeline_file}")
+        except Exception as e:
+            print(f"Error saving timeline: {e}")
 
-        out.write(result)
+        # Save Coords JSON
+        coords_file = output_file.replace(".mp4", "_coords.json")
+        try:
+            with open(coords_file, "w") as f:
+                json.dump(coordinate_log, f)
+            print(f"Face Coordinates saved: {coords_file}")
+        except Exception as e:
+            print(f"Error saving coords: {e}")
 
-    cap.release()
-    out.release()
+        finalize_video(input_file, output_file, index, fps, project_folder, final_folder, timing_info=timing)
     
-    # Compress timeline into segments
-    # [(start_time, end_time, mode), ...]
-    compressed_timeline = []
-    if timeline_frames:
-        curr_mode = timeline_frames[0][1]
-        start_f = timeline_frames[0][0]
-        
-        for i in range(1, len(timeline_frames)):
-            frame_idx, mode = timeline_frames[i]
-            if mode != curr_mode:
-                # End current segment
-                # Convert frame to seconds
-                end_f = timeline_frames[i-1][0]
-                compressed_timeline.append({
-                    "start": float(start_f) / fps,
-                    "end": float(end_f) / fps, # or frame_idx / fps for continuity
-                    "mode": curr_mode
-                })
-                # Start new
-                curr_mode = mode
-                start_f = frame_idx
-        
-        # Add last
-        end_f = timeline_frames[-1][0]
-        compressed_timeline.append({
-             "start": float(start_f) / fps,
-             "end": (float(end_f) + 1) / fps,
-             "mode": curr_mode
-        })
-    
-    # Save timeline JSON
-    timeline_file = output_file.replace(".mp4", "_timeline.json")
-    try:
-        import json
-        with open(timeline_file, "w") as f:
-            json.dump(compressed_timeline, f)
-        print(f"Timeline saved: {timeline_file}")
-    except Exception as e:
-        print(f"Error saving timeline: {e}")
-
-    # Save Coords JSON
-    coords_file = output_file.replace(".mp4", "_coords.json")
-    try:
-        with open(coords_file, "w") as f:
-            json.dump(coordinate_log, f)
-        print(f"Face Coordinates saved: {coords_file}")
-    except Exception as e:
-        print(f"Error saving coords: {e}")
-
-    finalize_video(input_file, output_file, index, fps, project_folder, final_folder)
-    
-    # Return dominant mode logic (or keep 15% rule as overall fallback)
-    if frame_2_face_count > (total_frames * 0.15):
-        return "2"
-    return "1"
+        # Return dominant mode logic (or keep 15% rule as overall fallback)
+        if frame_2_face_count > (total_frames * 0.15):
+            return "2"
+        return "1"
 
 
 def edit(project_folder="tmp", face_model="insightface", face_mode="auto", detection_period=None, filter_threshold=0.35, two_face_threshold=0.60, confidence_threshold=0.30, dead_zone=40, focus_active_speaker=False, active_speaker_mar=0.03, active_speaker_score_diff=1.5, include_motion=False, active_speaker_motion_deadzone=3.0, active_speaker_motion_sensitivity=0.05, active_speaker_decay=2.0, segments_data=None, no_face_mode="padding"):
@@ -1181,57 +1489,60 @@ def edit(project_folder="tmp", face_model="insightface", face_mode="auto", detec
             success = False
             detected_mode = "1" # Default if detection fails or fallback
 
-            # 1. Try InsightFace
-            if insightface_working:
-                try:
-                    # Capture returned mode
-                    res = generate_short_insightface(input_file, output_file, index, project_folder, final_folder, face_mode=face_mode, detection_period=detection_period, 
-                                                     filter_threshold=filter_threshold, two_face_threshold=two_face_threshold, confidence_threshold=confidence_threshold, dead_zone=dead_zone, focus_active_speaker=focus_active_speaker,
-                                                     active_speaker_mar=active_speaker_mar, active_speaker_score_diff=active_speaker_score_diff, include_motion=include_motion,
-                                                     active_speaker_motion_deadzone=active_speaker_motion_deadzone,
-                                                     active_speaker_motion_sensitivity=active_speaker_motion_sensitivity,
-                                                     active_speaker_decay=active_speaker_decay,
-                                                     no_face_mode=no_face_mode)
-                    if res: detected_mode = res
-                    success = True
-                except Exception as e:
-                    import traceback
-                    traceback.print_exc()
-                    print(f"InsightFace processing failed for {input_filename}: {e}")
-                    print("Falling back to MediaPipe/Haar...")
-            
-            # 2. Try MediaPipe if InsightFace failed or not available
-            if not success and mediapipe_working:
-                try:
-                    with mp_face_detection.FaceDetection(model_selection=1, min_detection_confidence=0.2) as face_detection, \
-                         mp_face_mesh.FaceMesh(static_image_mode=False, max_num_faces=2, refine_landmarks=True, min_detection_confidence=0.2, min_tracking_confidence=0.2) as face_mesh, \
-                         mp_pose.Pose(static_image_mode=False, min_detection_confidence=0.5, min_tracking_confidence=0.5) as pose:
-                        
-                        generate_short_mediapipe(input_file, output_file, index, face_mode, project_folder, final_folder, face_detection, face_mesh, pose, detection_period=detection_period, no_face_mode=no_face_mode)
-                        # We don't easily know detected mode here without return, assuming '1' or '2' based on last frame? 
-                        # Ideally function should return as well.
-                        detected_mode = "1" # Placeholder, user didn't complain about stats.
-                        # detected_mode = str(mp_num_faces) # Error fix: mp_num_faces not defined
-                        if face_mode == "2":
-                            detected_mode = "2"
-                    success = True
-                except Exception as e:
-                     print(f"MediaPipe processing failed (fallback): {e}")
-            
-            # 3. Try Haar if others failed
-            if not success and (use_haar or (not mediapipe_working and not insightface_working)):
-                 try:
-                    print("Attempts with Haar Cascade...")
-                    generate_short_haar(input_file, output_file, index, project_folder, final_folder, detection_period=detection_period, no_face_mode=no_face_mode)
-                    success = True
-                 except Exception as e2:
-                    print(f"Haar fallback also failed: {e2}")
+            with _prepared_cfr_source(input_file, index, final_folder) as (capture_file, timing):
+                # 1. Try InsightFace
+                if insightface_working:
+                    try:
+                        # Capture returned mode
+                        res = generate_short_insightface(input_file, output_file, index, project_folder, final_folder, face_mode=face_mode, detection_period=detection_period, 
+                                                         filter_threshold=filter_threshold, two_face_threshold=two_face_threshold, confidence_threshold=confidence_threshold, dead_zone=dead_zone, focus_active_speaker=focus_active_speaker,
+                                                         active_speaker_mar=active_speaker_mar, active_speaker_score_diff=active_speaker_score_diff, include_motion=include_motion,
+                                                         active_speaker_motion_deadzone=active_speaker_motion_deadzone,
+                                                         active_speaker_motion_sensitivity=active_speaker_motion_sensitivity,
+                                                         active_speaker_decay=active_speaker_decay,
+                                                         no_face_mode=no_face_mode,
+                                                         _preprocessed_input=capture_file,
+                                                         _media_timing=timing)
+                        if res: detected_mode = res
+                        success = True
+                    except Exception as e:
+                        import traceback
+                        traceback.print_exc()
+                        print(f"InsightFace processing failed for {input_filename}: {e}")
+                        print("Falling back to MediaPipe/Haar...")
+                
+                # 2. Try MediaPipe if InsightFace failed or not available
+                if not success and mediapipe_working:
+                    try:
+                        with mp_face_detection.FaceDetection(model_selection=1, min_detection_confidence=0.2) as face_detection, \
+                             mp_face_mesh.FaceMesh(static_image_mode=False, max_num_faces=2, refine_landmarks=True, min_detection_confidence=0.2, min_tracking_confidence=0.2) as face_mesh, \
+                             mp_pose.Pose(static_image_mode=False, min_detection_confidence=0.5, min_tracking_confidence=0.5) as pose:
+                            
+                            generate_short_mediapipe(input_file, output_file, index, face_mode, project_folder, final_folder, face_detection, face_mesh, pose, detection_period=detection_period, no_face_mode=no_face_mode, _preprocessed_input=capture_file, _media_timing=timing)
+                            # We don't easily know detected mode here without return, assuming '1' or '2' based on last frame? 
+                            # Ideally function should return as well.
+                            detected_mode = "1" # Placeholder, user didn't complain about stats.
+                            # detected_mode = str(mp_num_faces) # Error fix: mp_num_faces not defined
+                            if face_mode == "2":
+                                detected_mode = "2"
+                        success = True
+                    except Exception as e:
+                         print(f"MediaPipe processing failed (fallback): {e}")
+                
+                # 3. Try Haar if others failed
+                if not success and (use_haar or (not mediapipe_working and not insightface_working)):
+                     try:
+                        print("Attempts with Haar Cascade...")
+                        generate_short_haar(input_file, output_file, index, project_folder, final_folder, detection_period=detection_period, no_face_mode=no_face_mode, _preprocessed_input=capture_file, _media_timing=timing)
+                        success = True
+                     except Exception as e2:
+                        print(f"Haar fallback also failed: {e2}")
 
-            # 4. Last Resort: Center Crop
-            if not success:
-                generate_short_fallback(input_file, output_file, index, project_folder, final_folder, no_face_mode=no_face_mode)
-                detected_mode = "1"
-                success = True
+                # 4. Last Resort: Center Crop
+                if not success:
+                    generate_short_fallback(input_file, output_file, index, project_folder, final_folder, no_face_mode=no_face_mode, _preprocessed_input=capture_file, _media_timing=timing)
+                    detected_mode = "1"
+                    success = True
             
             # Save mode
             face_modes_log[f"output{str(index).zfill(3)}"] = detected_mode
