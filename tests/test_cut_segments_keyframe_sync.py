@@ -1,5 +1,6 @@
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -507,6 +508,233 @@ class TestCutSegmentsKeyframeSync(unittest.TestCase):
         self.assertIn("120.000%150.100", calls[0])
         self.assertIn("30.000%150.100", calls[1])
         self.assertAlmostEqual(kf, 115.0, places=3)
+
+    def test_probe_preceding_keyframe_nonzero_stream_start_na_pts_and_early_break(self):
+        """Non-zero stream.start_time, pts_time='N/A'->dts_time fallback, and early break at 0."""
+        # Case A: stream.start_time=100.0, pkt.pts_time=106.0 -> rel_ts=6.0
+        payload_pts = {
+            "streams": [{"start_time": "100.000"}],
+            "packets": [
+                {"pts_time": "106.000", "flags": "K_"},
+                {"pts_time": "112.000", "flags": "K_"},
+            ],
+        }
+        with patch("subprocess.run", return_value=_make_probe_proc(payload_pts)):
+            kf = cut_segments._probe_preceding_keyframe("input.mp4", 10.0)
+        self.assertAlmostEqual(kf, 6.0, places=3)
+
+        # Case B: pts_time='N/A' falls back to dts_time with non-zero stream.start_time
+        payload_na_pts = {
+            "streams": [{"start_time": "100.000"}],
+            "packets": [
+                {"pts_time": "N/A", "dts_time": "106.000", "flags": "K"},
+            ],
+        }
+        with patch("subprocess.run", return_value=_make_probe_proc(payload_na_pts)):
+            kf = cut_segments._probe_preceding_keyframe("input.mp4", 10.0)
+        self.assertAlmostEqual(kf, 6.0, places=3)
+
+        # Case C: target <= 30s with no packets breaks after 1 probe (window_start <= 0.0)
+        calls = []
+
+        def fake_empty(cmd, *args, **kwargs):
+            calls.append(cmd)
+            return _make_probe_proc({"streams": [{"start_time": "0.0"}], "packets": []})
+
+        with patch("subprocess.run", side_effect=fake_empty):
+            kf = cut_segments._probe_preceding_keyframe("input.mp4", 20.0)
+        self.assertIsNone(kf)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("0.000%20.100", calls[0])
+
+    def test_start_time_hhmmss_and_int_milliseconds(self):
+        """HH:MM:SS string and integer ms start_time/duration normalize cleanly for keyframe sync."""
+        for label, start_val, dur_val in [
+            ("HHMMSS", "00:00:10", 20.0),
+            ("IntMs", 10000, 20000),
+        ]:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmpdir:
+                project = self._setup_project(tmpdir)
+                out_file = project / "cuts" / f"001_90_{label}_original_scale.mp4"
+                ffmpeg_cmds = []
+
+                def fake_run(cmd, *args, **kwargs):
+                    if cmd[0] == "ffmpeg":
+                        ffmpeg_cmds.append(cmd)
+                        out_file.write_bytes(b"stream-copied clip")
+                        return _make_probe_proc(returncode=0)
+                    if "-read_intervals" in cmd:
+                        return _make_probe_proc(
+                            {
+                                "streams": [{"start_time": "0.0"}],
+                                "packets": [{"pts_time": "6.000", "flags": "K"}],
+                            }
+                        )
+                    return _make_probe_proc(
+                        {
+                            "streams": [
+                                {"codec_type": "video", "start_time": "0.000"},
+                                {"codec_type": "audio", "start_time": "0.000"},
+                            ],
+                            "format": {"duration": "24.000"},
+                        }
+                    )
+
+                segments_data = {
+                    "segments": [
+                        {
+                            "title": label,
+                            "score": 90,
+                            "start_time": start_val,
+                            "duration": dur_val,
+                        }
+                    ]
+                }
+
+                with patch("scripts.cut_segments.check_nvenc_support", return_value=False), \
+                     patch("subprocess.run", side_effect=fake_run), \
+                     patch("scripts.cut_json.cut_json_transcript") as mock_cut_json:
+                    cut_segments.cut(segments_data, project_folder=str(project), skip_video=False)
+
+                self.assertEqual(len(ffmpeg_cmds), 1)
+                if label == "IntMs":
+                    self.assertEqual(ffmpeg_cmds[0][ffmpeg_cmds[0].index("-ss") + 1], "10.000")
+                    self.assertEqual(ffmpeg_cmds[0][ffmpeg_cmds[0].index("-t") + 1], "20.000")
+                args, _ = mock_cut_json.call_args
+                self.assertEqual((args[2], args[3]), (6.0, 30.0))
+
+    def test_multiple_segments_mixed_stream_copy_reencode_and_splice(self):
+        """Single cut() call with stream-copy snap, re-encode fallback, and multi-slice."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            project = self._setup_project(tmpdir)
+            out1 = project / "cuts" / "001_90_Seg_One_original_scale.mp4"
+            out2 = project / "cuts" / "002_85_Seg_Two_original_scale.mp4"
+            ffprobe_cmds = []
+
+            def fake_run(cmd, *args, **kwargs):
+                if cmd[0] == "ffmpeg":
+                    out_target = cmd[-1]
+                    if out_target == str(out1):
+                        out1.write_bytes(b"seg1 stream copy")
+                        return _make_probe_proc(returncode=0)
+                    if out_target == str(out2):
+                        if cmd[cmd.index("-c:v") + 1] == "copy":
+                            raise subprocess.CalledProcessError(1, cmd, stderr="copy failed")
+                        out2.write_bytes(b"seg2 reencoded")
+                        return _make_probe_proc(returncode=0)
+                    raise AssertionError(f"Unexpected ffmpeg target: {out_target}")
+
+                ffprobe_cmds.append(cmd)
+                if "-read_intervals" in cmd:
+                    return _make_probe_proc(
+                        {
+                            "streams": [{"start_time": "0.0"}],
+                            "packets": [{"pts_time": "6.000", "flags": "K"}],
+                        }
+                    )
+                return _make_probe_proc(
+                    {
+                        "streams": [
+                            {"codec_type": "video", "start_time": "0.000"},
+                            {"codec_type": "audio", "start_time": "0.000"},
+                        ],
+                        "format": {"duration": "24.000"},
+                    }
+                )
+
+            segments_data = {
+                "segments": [
+                    {
+                        "title": "Seg One",
+                        "score": 90,
+                        "start_time": 10.0,
+                        "duration": 20.0,
+                    },
+                    {
+                        "title": "Seg Two",
+                        "score": 85,
+                        "start_time": 40.0,
+                        "duration": 15.0,
+                    },
+                    {
+                        "title": "Seg Three",
+                        "score": 95,
+                        "start_time": 60.0,
+                        "duration": 20.0,
+                        "segments_to_splice": [(60.0, 70.0), (80.0, 90.0)],
+                    },
+                ]
+            }
+
+            with patch("scripts.cut_segments.check_nvenc_support", return_value=False), \
+                 patch("scripts.smart_clipping.splice_topic_segments") as mock_splice, \
+                 patch("subprocess.run", side_effect=fake_run), \
+                 patch("scripts.cut_json.cut_json_transcript") as mock_cut_json:
+                cut_segments.cut(segments_data, project_folder=str(project), skip_video=False)
+
+            # Only segment 1 triggered ffprobe (2 calls); segments 2 and 3 triggered 0 ffprobe calls
+            self.assertEqual(len(ffprobe_cmds), 2)
+            mock_splice.assert_called_once()
+            self.assertEqual(mock_cut_json.call_count, 3)
+
+            call1_args, call1_kwargs = mock_cut_json.call_args_list[0]
+            self.assertEqual((call1_args[2], call1_args[3]), (6.0, 30.0))
+            self.assertIsNone(call1_kwargs["segments_to_splice"])
+
+            call2_args, call2_kwargs = mock_cut_json.call_args_list[1]
+            self.assertEqual((call2_args[2], call2_args[3]), (40.0, 55.0))
+            self.assertIsNone(call2_kwargs["segments_to_splice"])
+
+            call3_args, call3_kwargs = mock_cut_json.call_args_list[2]
+            self.assertEqual((call3_args[2], call3_args[3]), (60.0, 80.0))
+            self.assertEqual(call3_kwargs["segments_to_splice"], [(60.0, 70.0), (80.0, 90.0)])
+
+    def test_continuous_cut_does_not_import_smart_clipping(self):
+        """Continuous cuts must work cleanly without importing scripts.smart_clipping."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            project = self._setup_project(tmpdir)
+            out_file = project / "cuts" / "001_90_No_Heavy_Import_original_scale.mp4"
+
+            def fake_run(cmd, *args, **kwargs):
+                if cmd[0] == "ffmpeg":
+                    out_file.write_bytes(b"stream copy")
+                    return _make_probe_proc(returncode=0)
+                if "-read_intervals" in cmd:
+                    return _make_probe_proc(
+                        {
+                            "streams": [{"start_time": "0.0"}],
+                            "packets": [{"pts_time": "6.000", "flags": "K"}],
+                        }
+                    )
+                return _make_probe_proc(
+                    {
+                        "streams": [
+                            {"codec_type": "video", "start_time": "0.000"},
+                            {"codec_type": "audio", "start_time": "0.000"},
+                        ],
+                        "format": {"duration": "24.000"},
+                    }
+                )
+
+            segments_data = {
+                "segments": [
+                    {
+                        "title": "No Heavy Import",
+                        "score": 90,
+                        "start_time": 10.0,
+                        "duration": 20.0,
+                    }
+                ]
+            }
+
+            with patch.dict(sys.modules, {"scripts.smart_clipping": None}), \
+                 patch("scripts.cut_segments.check_nvenc_support", return_value=False), \
+                 patch("subprocess.run", side_effect=fake_run), \
+                 patch("scripts.cut_json.cut_json_transcript") as mock_cut_json:
+                cut_segments.cut(segments_data, project_folder=str(project), skip_video=False)
+
+            args, _ = mock_cut_json.call_args
+            self.assertEqual((args[2], args[3]), (6.0, 30.0))
 
 
 if __name__ == "__main__":
