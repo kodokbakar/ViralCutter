@@ -343,7 +343,7 @@ class TestEditVideoSync(unittest.TestCase):
             cmd = cmds[-1]
             self.assertNotIn("-r", cmd)
             self.assertNotIn("-itsoffset", cmd)
-            self.assertIn("asetpts=PTS-STARTPTS+0.500000/TB,aresample=async=1:first_pts=0", cmd)
+            self.assertIn("asetpts=PTS-STARTPTS+0.500000/TB,aresample=async=1:min_hard_comp=0.001:first_pts=0", cmd)
             self.assertFalse(out_file.exists())
             self.assertFalse((cuts_dir / "output-audio-1.aac").exists())
 
@@ -361,7 +361,7 @@ class TestEditVideoSync(unittest.TestCase):
             self.assertEqual(cmd[itsoff_idx + 1], "0.400000")
             self.assertEqual(cmd[itsoff_idx + 2], "-i")
             self.assertEqual(cmd[itsoff_idx + 3], str(out_file))
-            self.assertIn("asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0", cmd)
+            self.assertIn("asetpts=PTS-STARTPTS,aresample=async=1:min_hard_comp=0.001:first_pts=0", cmd)
 
             # 5c: silent video (has_audio=False)
             out_file.write_bytes(b"video")
@@ -402,7 +402,7 @@ class TestEditVideoSync(unittest.TestCase):
                 )
             cmd = cmds[-1]
             self.assertNotIn("-itsoffset", cmd)
-            self.assertIn("asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0", cmd)
+            self.assertIn("asetpts=PTS-STARTPTS,aresample=async=1:min_hard_comp=0.001:first_pts=0", cmd)
             self.assertNotIn("/TB", cmd[cmd.index("-af") + 1])
 
             # 5f: negative a_start (-0.05) vs v_start (0.05) applies -itsoffset 0.100000
@@ -419,7 +419,7 @@ class TestEditVideoSync(unittest.TestCase):
             self.assertEqual(cmd[itsoff_idx + 1], "0.100000")
             self.assertEqual(cmd[itsoff_idx + 2], "-i")
             self.assertEqual(cmd[itsoff_idx + 3], str(out_file))
-            self.assertIn("asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0", cmd)
+            self.assertIn("asetpts=PTS-STARTPTS,aresample=async=1:min_hard_comp=0.001:first_pts=0", cmd)
 
             # 5g: v_start=None with a_start=0.25 pads audio by 0.25s
             out_file.write_bytes(b"video")
@@ -432,7 +432,7 @@ class TestEditVideoSync(unittest.TestCase):
                 )
             cmd = cmds[-1]
             self.assertNotIn("-itsoffset", cmd)
-            self.assertIn("asetpts=PTS-STARTPTS+0.250000/TB,aresample=async=1:first_pts=0", cmd)
+            self.assertIn("asetpts=PTS-STARTPTS+0.250000/TB,aresample=async=1:min_hard_comp=0.001:first_pts=0", cmd)
 
     # --- Group 6: generate_short_* behaviors ---
 
@@ -500,6 +500,7 @@ class TestEditVideoSync(unittest.TestCase):
             cap = _make_cap(fps=30.0, frames=[])
             with patch.object(edit_video.cv2, "CascadeClassifier", return_value=good_cascade), \
                  patch.object(edit_video.cv2, "VideoCapture", return_value=cap), \
+                 patch.object(edit_video.cv2, "VideoWriter", MagicMock()), \
                  patch.object(edit_video, "finalize_video") as mock_fin:
                 edit_video.generate_short_haar(
                     in_file, out_file, 0, str(proj), str(final_dir),
@@ -520,6 +521,7 @@ class TestEditVideoSync(unittest.TestCase):
             cap = _make_cap(fps=0.0, frames=[])
 
             with patch.object(edit_video.cv2, "VideoCapture", return_value=cap), \
+                 patch.object(edit_video.cv2, "VideoWriter", MagicMock()), \
                  patch.object(edit_video, "finalize_video") as mock_fin:
                 edit_video.generate_short_mediapipe(
                     in_file, out_file, 0, "auto", str(proj), str(final_dir),
@@ -541,6 +543,7 @@ class TestEditVideoSync(unittest.TestCase):
             cap = _make_cap(fps=10.0, frames=[object(), object()])
 
             with patch.object(edit_video.cv2, "VideoCapture", return_value=cap), \
+                 patch.object(edit_video.cv2, "VideoWriter", MagicMock()), \
                  patch.object(edit_video, "detect_faces_insightface", return_value=[]), \
                  patch.object(edit_video, "resize_with_padding", return_value=object()), \
                  patch.object(edit_video, "finalize_video") as mock_fin:
@@ -601,7 +604,15 @@ class TestEditVideoSync(unittest.TestCase):
 
             # Also verify MediaPipe -> Fallback and Haar -> Fallback forward _preprocessed_input & _media_timing
             ffmpeg_calls.clear()
-            with patch.object(edit_video, "_probe_media_timing", return_value=vfr_timing), \
+            mp_stub = types.SimpleNamespace(
+                solutions=types.SimpleNamespace(
+                    face_detection=MagicMock(),
+                    face_mesh=MagicMock(),
+                    pose=MagicMock(),
+                )
+            )
+            with patch.object(edit_video, "mp", mp_stub), \
+                 patch.object(edit_video, "_probe_media_timing", return_value=vfr_timing), \
                  patch.object(edit_video, "get_best_encoder", return_value=("libx264", "ultrafast")), \
                  patch.object(edit_video.subprocess, "run", side_effect=fake_run), \
                  patch.object(edit_video, "generate_short_mediapipe", side_effect=RuntimeError("mp fail")) as mock_mp, \
@@ -663,10 +674,14 @@ class TestEditVideoSync(unittest.TestCase):
                 out_file.write_bytes(b"raw encoded")
                 return proc
 
+            empty_cascade = MagicMock()
+            empty_cascade.empty.return_value = True
+
             with patch.object(edit_video, "_probe_media_timing", return_value=silent_vfr) as mock_probe, \
                  patch.object(edit_video, "get_best_encoder", return_value=("libx264", "ultrafast")), \
                  patch.object(edit_video.subprocess, "run", side_effect=fake_run), \
                  patch.object(edit_video.subprocess, "Popen", side_effect=fake_popen), \
+                 patch.object(edit_video.cv2, "CascadeClassifier", return_value=empty_cascade), \
                  patch.object(edit_video.cv2, "VideoCapture", return_value=cap) as mock_vc:
                 edit_video.edit(project_folder=str(proj), face_model="none")
 

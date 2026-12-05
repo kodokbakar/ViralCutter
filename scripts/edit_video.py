@@ -427,9 +427,9 @@ def finalize_video(input_file, output_file, index, fps, project_folder, final_fo
         if v_offset >= 0.001:
             command.extend(["-itsoffset", f"{v_offset:.6f}"])
         af_filter = (
-            f"asetpts=PTS-STARTPTS+{a_offset:.6f}/TB,aresample=async=1:first_pts=0"
+            f"asetpts=PTS-STARTPTS+{a_offset:.6f}/TB,aresample=async=1:min_hard_comp=0.001:first_pts=0"
             if a_offset >= 0.001
-            else "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0"
+            else "asetpts=PTS-STARTPTS,aresample=async=1:min_hard_comp=0.001:first_pts=0"
         )
         command.extend([
             "-i", output_file,
