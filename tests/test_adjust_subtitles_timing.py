@@ -1,17 +1,23 @@
 import json
+import math
 import pytest
 
-from scripts.adjust_subtitles import format_time_ass, generate_ass_from_file
+from scripts.adjust_subtitles import POP_TAG, format_time_ass, generate_ass_from_file
 
 
 def _run_generate(tmp_path, segments, *, gap_limit=0.5, mode="highlight", words_per_block=3,
-                  enable_hook_header=False, hook_title=None, filename="000_sample_processed.json"):
+                  enable_hook_header=False, hook_title=None, filename="000_sample_processed.json",
+                  layout_mode=None, face_modes=None):
     input_json = tmp_path / filename
     output_ass = tmp_path / "output.ass"
     payload = {"segments": segments}
     if hook_title is not None:
         payload["hook_title"] = hook_title
     input_json.write_text(json.dumps(payload), encoding="utf-8")
+
+    extra_kwargs = {}
+    if layout_mode is not None:
+        extra_kwargs["layout_mode"] = layout_mode
 
     generate_ass_from_file(
         input_path=str(input_json),
@@ -37,9 +43,11 @@ def _run_generate(tmp_path, segments, *, gap_limit=0.5, mode="highlight", words_
         outline_thickness=2,
         shadow_size=1,
         uppercase=False,
+        face_modes=face_modes or {},
         remove_punctuation=False,
         enable_hook_header=enable_hook_header,
         hook_title=hook_title,
+        **extra_kwargs,
     )
     return output_ass.read_text(encoding="utf-8")
 
@@ -280,4 +288,192 @@ def test_negative_start_timestamp_clamped_to_zero(tmp_path):
     assert [(r["start"], r["end"]) for r in lines] == [
         ("0:00:00.00", "0:00:00.40"),
         ("0:00:00.40", "0:00:00.60"),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Group 6: Empty inputs, string/non-finite gap_limit, centisecond equality,
+#          gaming+timeline mid_time, and missing-words / cross-segment fallback
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("enable_hook_header", [False, True])
+def test_empty_segments_list_handles_cleanly(tmp_path, enable_hook_header):
+    ass_text = _run_generate(
+        tmp_path,
+        [],
+        enable_hook_header=enable_hook_header,
+        hook_title="EMPTY TEST" if enable_hook_header else None,
+    )
+
+    assert _dialogue_lines(ass_text, style="Default") == []
+    hook_lines = _dialogue_lines(ass_text, style="HookHeader")
+    if enable_hook_header:
+        assert len(hook_lines) == 1
+        assert hook_lines[0]["start"] == "0:00:00.00"
+    else:
+        assert hook_lines == []
+
+
+def test_empty_words_and_blank_text_segment_skipped_cleanly(tmp_path):
+    segments = [
+        {"start": 0.1, "end": 0.5, "text": "", "words": []},
+        {
+            "start": 0.8,
+            "end": 1.6,
+            "text": "lanjut lagi",
+            "words": [
+                {"word": "lanjut", "start": 0.8, "end": 1.1},
+                {"word": "lagi", "start": 1.3, "end": 1.6},
+            ],
+        },
+    ]
+    ass_text = _run_generate(tmp_path, segments, gap_limit=0.5)
+    lines = _dialogue_lines(ass_text, style="Default")
+
+    assert [(r["start"], r["end"]) for r in lines] == [
+        ("0:00:00.80", "0:00:01.30"),
+        ("0:00:01.30", "0:00:01.60"),
+    ]
+
+
+def test_string_gap_limit_bridges_short_gaps(tmp_path):
+    segments = [
+        {
+            "start": 0.5,
+            "end": 1.6,
+            "text": "satu dua",
+            "words": [
+                {"word": "satu", "start": 0.5, "end": 0.9},
+                {"word": "dua", "start": 1.2, "end": 1.6},
+            ],
+        }
+    ]
+    ass_text = _run_generate(tmp_path, segments, gap_limit="0.5")
+    lines = _dialogue_lines(ass_text, style="Default")
+
+    assert [(r["start"], r["end"]) for r in lines] == [
+        ("0:00:00.50", format_time_ass(1.2)),
+        (format_time_ass(1.2), format_time_ass(1.6)),
+    ]
+
+
+@pytest.mark.parametrize(
+    "gap_limit",
+    [math.nan, math.inf, -math.inf, "not-a-number"],
+)
+def test_non_finite_or_non_numeric_gap_limit_does_not_bridge(tmp_path, gap_limit):
+    segments = [
+        {
+            "start": 0.5,
+            "end": 1.6,
+            "text": "satu dua",
+            "words": [
+                {"word": "satu", "start": 0.5, "end": 0.9},
+                {"word": "dua", "start": 1.2, "end": 1.6},
+            ],
+        }
+    ]
+    ass_text = _run_generate(tmp_path, segments, gap_limit=gap_limit)
+    lines = _dialogue_lines(ass_text, style="Default")
+
+    assert [(r["start"], r["end"]) for r in lines] == [
+        ("0:00:00.50", format_time_ass(0.9)),
+        (format_time_ass(1.2), format_time_ass(1.6)),
+    ]
+
+
+def test_centisecond_exact_equality_on_fractional_and_subcentisecond_gaps(tmp_path):
+    segments = [
+        {
+            "start": 1.004,
+            "end": 2.1,
+            "text": "satu dua tiga",
+            "words": [
+                {"word": "satu", "start": 1.004, "end": 1.201},
+                # Sub-centisecond gap: 0.008s (< 0.5)
+                {"word": "dua", "start": 1.209, "end": 1.456},
+                # Fractional gap: 0.147s (< 0.5)
+                {"word": "tiga", "start": 1.603, "end": 2.008},
+            ],
+        }
+    ]
+    ass_text = _run_generate(tmp_path, segments, gap_limit=0.5)
+    lines = _dialogue_lines(ass_text, style="Default")
+
+    assert len(lines) == 3
+    assert lines[0]["end"] == lines[1]["start"] == format_time_ass(1.209)
+    assert lines[1]["end"] == lines[2]["start"] == format_time_ass(1.603)
+
+
+def test_gaming_mode_with_timeline_uses_post_extension_mid_time(tmp_path):
+    final_dir = tmp_path / "final"
+    final_dir.mkdir(parents=True, exist_ok=True)
+    # Word 0 starts 1.0..1.2 (pre-extension mid=1.1 -> mode 1),
+    # bridged forward to 1.6 (post-extension mid=1.3 -> mode 2).
+    # Word 1 is 1.6..1.9 (mid=1.75 -> mode 1).
+    timeline = [
+        {"start": 0.0, "end": 1.25, "mode": "1"},
+        {"start": 1.25, "end": 1.70, "mode": "2"},
+        {"start": 1.70, "end": 3.0, "mode": "1"},
+    ]
+    (final_dir / "000_sample_timeline.json").write_text(json.dumps(timeline), encoding="utf-8")
+
+    segments = [
+        {
+            "start": 1.0,
+            "end": 1.9,
+            "text": "BOOM normal",
+            "words": [
+                {"word": "BOOM", "start": 1.0, "end": 1.2, "is_shout": True},
+                {"word": "normal", "start": 1.6, "end": 1.9},
+            ],
+        }
+    ]
+    ass_text = _run_generate(
+        tmp_path,
+        segments,
+        gap_limit=0.5,
+        mode="word_by_word",
+        layout_mode="9:16_gaming_split",
+    )
+
+    style_lines = [l for l in ass_text.splitlines() if l.startswith("Style: Default")]
+    assert len(style_lines) == 1
+    style_parts = style_lines[0].split(",")
+    assert style_parts[-5] == "2"
+    assert style_parts[-2] == "400"
+
+    lines = _dialogue_lines(ass_text, style="Default")
+    assert len(lines) == 2
+    assert lines[0]["start"] == "0:00:01.00"
+    assert lines[0]["end"] == "0:00:01.60"
+    assert lines[0]["text"] == f"{{\\an5\\pos(180,320)}}{POP_TAG}BOOM"
+    assert lines[1]["start"] == format_time_ass(1.6)
+    assert lines[1]["end"] == format_time_ass(1.9)
+    assert lines[1]["text"] == "normal"
+
+
+def test_segment_without_words_fallback_and_cross_segment_gap_bridging(tmp_path):
+    segments = [
+        {"start": 0.5, "end": 1.5, "text": "Satu dua"},
+        {
+            "start": 1.7,
+            "end": 3.2,
+            "text": "tiga empat",
+            "words": [
+                {"word": "tiga", "start": 1.7, "end": 2.0},     # 0.2s cross-segment gap (< 0.5)
+                {"word": "empat", "start": None, "end": None},  # interpolated to 2.0..3.2
+            ],
+        },
+        {"start": 3.8, "end": 4.4, "text": "lima"},  # 0.6s cross-segment gap (>= 0.5)
+    ]
+    ass_text = _run_generate(tmp_path, segments, gap_limit=0.5, mode="word_by_word")
+    lines = _dialogue_lines(ass_text, style="Default")
+
+    assert [(r["start"], r["end"]) for r in lines] == [
+        ("0:00:00.50", "0:00:01.00"),
+        ("0:00:01.00", format_time_ass(1.7)),
+        (format_time_ass(1.7), "0:00:02.00"),
+        ("0:00:02.00", format_time_ass(3.2)),
+        (format_time_ass(3.8), format_time_ass(4.4)),
     ]
