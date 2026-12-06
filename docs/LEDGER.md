@@ -27,6 +27,7 @@
 | `issue-22` | Prioritize lightweight face detector for facecam reaction scoring | developer | `perf/issue-22` | `DONE` | Commits `c210aa2`, `afb97ca`; Tester PASS & Reviewer APPROVE; PR #26 merged (`6348ade`) |
 | `issue-23` | Fast-fail timeout guard and low token budget for LLM candidate refinement | developer | `perf/issue-23` | `DONE` | Commits `986e305`, `6fc5ebb`; Tester PASS & Reviewer APPROVE; Merged into main (`fd7ff06`) |
 | `issue-27` | Fix subtitle early desync in podcast mode (`smart_clipping=false`) due to keyframe snapping | developer / tester / reviewer / integrator | `fix/issue-27` (cleaned) | `DONE` | Commits `d269ff8`, `45cadaf`, merged into `main` (`a222ac8`); Tester PASS (14 mocked `unittest` + `py_compile`), Reviewer APPROVE; Colab E2E/full `pytest` deferred |
+| `issue-28` | Fix raw `.aac` extraction and forced `-r fps` A/V drift in `edit_video.py` | developer / tester / reviewer / integrator | `fix/issue-28` (cleaned) | `DONE` | Commits `d27acd1`, `f11cf6f`, `53af060`, merged into `main` (`e9bcf64`); Tester PASS & Reviewer APPROVE; 59 targeted `pytest` + synthetic `ffmpeg` A/V & VFR checks passed; Colab full E2E deferred |
 
 Status: `TODO` · `WIP` · `BLOCKED` · `DONE`
 
@@ -47,6 +48,7 @@ Status: `TODO` · `WIP` · `BLOCKED` · `DONE`
 | `DEC-011` | **Drive FUSE Facecam Scratch Pre-Extraction (`issue-19`)**: Pre-extracted only the cropped facecam quadrant via single-pass FFmpeg into local scratch storage on `/content/drive` & `/mnt/` mounts with 50MB disk guard and `already_cropped=True` coordinate mapping. |
 | `DEC-012` | **Lightweight Detector Cascade & Temporal ROI Caching (`issue-22`)**: Prioritized MediaPipe Face Mesh -> OpenCV Haar Cascade -> lazy InsightFace fallback with 30%-padded temporal ROI caching across sample offsets and guaranteed `face_mesh.close()` cleanup. |
 | `DEC-013` | **Keyframe-Aligned Transcript Window on Stream-Copied Cuts (`issue-27`)**: Preserved `#5` stream-copy cutting in `scripts/cut_segments.py` and probed `ffprobe` preceding keyframe/stream start & duration on non-empty stream-copied outputs to align `cut_json_transcript` (and 1-slice `segments_to_splice`) without breaking re-encode fallbacks or mocked tests. |
+| `DEC-014` | **Direct Container Audio Muxing & Lazy VFR Normalization (`issue-28`)**: Removed raw ADTS `.aac` extraction and forced `-r` muxing in `scripts/edit_video.py`, muxing audio directly from `input_file` with `-itsoffset` / `asetpts`+`aresample=async=1:min_hard_comp=0.001:first_pts=0` PTS alignment, `-an` silent video support, and single-pass lazy VFR-to-CFR normalization across `edit()` and `generate_short_*`. |
 
 ## Rules
 - Read this ledger before starting or resuming work.
