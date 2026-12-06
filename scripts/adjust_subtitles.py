@@ -1,4 +1,5 @@
 import json
+import math
 import re
 import os
 from typing import Any, Dict, List, Optional
@@ -391,7 +392,12 @@ def generate_ass_from_file(input_path, output_path, project_folder,
             f.write(f"Dialogue: 1,0:00:00.00,{hook_end_ass},HookHeader,,0,0,0,,{formatted_hook}\n")
             total_lines_written += 1
 
-        last_end_time = 0.0
+        spoken_events = []
+        try:
+            parsed_gap = float(gap_limit)
+            gap_limit_val = parsed_gap if math.isfinite(parsed_gap) and parsed_gap > 0.0 else 0.0
+        except (TypeError, ValueError):
+            gap_limit_val = 0.0
 
         for segment in json_data.get('segments', []):
             valid_words = reconcile_segment_words(segment)
@@ -436,21 +442,18 @@ def generate_ass_from_file(input_path, output_path, project_folder,
                 if not start_times: continue
 
                 for j in range(len(block)):
-                    start_sec = start_times[j]
-                    end_sec = end_times[j]
+                    start_sec = max(0.0, float(start_times[j]))
+                    end_sec = max(start_sec, float(end_times[j]))
 
-                    # Prevent overlap and close gaps
-                    if start_sec - last_end_time < gap_limit:
-                        start_sec = last_end_time
-
-                    # Ensure valid duration
-                    if end_sec < start_sec:
-                        end_sec = start_sec
-
-                    start_time_ass = format_time_ass(start_sec)
-                    end_time_ass = format_time_ass(end_sec)
-
-                    last_end_time = end_sec
+                    # Prevent overlap and bridge short gaps forward on prev["end"]
+                    if spoken_events:
+                        prev = spoken_events[-1]
+                        if start_sec < prev["end"]:
+                            start_sec = prev["end"]
+                            if end_sec < start_sec:
+                                end_sec = start_sec
+                        elif 0.0 < (start_sec - prev["end"]) < gap_limit_val:
+                            prev["end"] = start_sec
 
                     line = ""
                     if mode == "highlight":
@@ -497,35 +500,41 @@ def generate_ass_from_file(input_path, output_path, project_folder,
                                 words_line.append(word)
                         line = " ".join(words_line).strip()
 
-                    # Check dynamic timeline for this specific time
-                    pos_tag = ""
+                    spoken_events.append({"start": start_sec, "end": end_sec, "line": line})
 
-                    if timeline_data:
-                        # Verify if middle of subtitle is in a '2' mode segment
-                        mid_time = (start_sec + end_sec) / 2
-                        found_mode = "1"
-                        for seg in timeline_data:
-                            if seg['start'] <= mid_time <= seg['end']:
-                                found_mode = seg['mode']
-                                break
+        for ev in spoken_events:
+            # Check dynamic timeline for this specific time
+            pos_tag = ""
+            line = ev["line"]
 
-                        if found_mode == "2":
-                             # Force Center (Relative to PlayRes 360x640)
-                             x_pos = 360 // 2  # 180
-                             y_pos = 640 // 2  # 320
-                             current_line_alignment = 5 # Center
+            if timeline_data:
+                # Verify if middle of subtitle is in a '2' mode segment
+                mid_time = (ev["start"] + ev["end"]) / 2
+                found_mode = "1"
+                for seg in timeline_data:
+                    if seg['start'] <= mid_time <= seg['end']:
+                        found_mode = seg['mode']
+                        break
 
-                             # Apply Override Tags: {\an5\pos(x,y)}
-                             pos_tag = f"{{\\an{current_line_alignment}\\pos({x_pos},{y_pos})}}"
-                             final_line = f"{pos_tag}{line}"
-                        else:
-                             # Mode 1: Respect User Config (Standard Style)
-                             final_line = line
-                    else:
-                        final_line = line
+                if found_mode == "2":
+                     # Force Center (Relative to PlayRes 360x640)
+                     x_pos = 360 // 2  # 180
+                     y_pos = 640 // 2  # 320
+                     current_line_alignment = 5 # Center
 
-                    f.write(f"Dialogue: 0,{start_time_ass},{end_time_ass},Default,,0,0,0,,{final_line}\n")
-                    total_lines_written += 1
+                     # Apply Override Tags: {\an5\pos(x,y)}
+                     pos_tag = f"{{\\an{current_line_alignment}\\pos({x_pos},{y_pos})}}"
+                     line_with_pos = f"{pos_tag}{line}"
+                else:
+                     # Mode 1: Respect User Config (Standard Style)
+                     line_with_pos = line
+            else:
+                line_with_pos = line
+
+            start_ass = format_time_ass(ev["start"])
+            end_ass = format_time_ass(ev["end"])
+            f.write(f"Dialogue: 0,{start_ass},{end_ass},Default,,0,0,0,,{line_with_pos}\n")
+            total_lines_written += 1
 
     if total_lines_written == 0:
         print(f"[WARN] No dialogue lines written for {input_path}")
