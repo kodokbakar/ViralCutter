@@ -1,8 +1,10 @@
 """Streamable HTTP (/mcp) transport handler and lazy FastAPI router."""
 
+from __future__ import annotations
+
 import asyncio
 import json
-import queue
+import queue as _queue
 import secrets
 import threading
 import time
@@ -27,7 +29,7 @@ class _SessionState:
     session_id: str
     created_at: float = field(default_factory=time.monotonic)
     last_seen: float = field(default_factory=time.monotonic)
-    queue: queue.Queue = field(default_factory=queue.Queue)
+    queue: _queue.Queue = field(default_factory=_queue.Queue)
     closed: bool = False
 
 
@@ -212,7 +214,7 @@ class StreamableHTTPHandler:
                         break
                     try:
                         item = await asyncio.to_thread(session.queue.get, True, ping_interval)
-                    except queue.Empty:
+                    except _queue.Empty:
                         yield ": ping\n\n"
                         continue
                     if item is None:

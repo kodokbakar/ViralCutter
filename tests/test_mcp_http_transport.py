@@ -393,3 +393,14 @@ def test_http_cross_origin_all_methods_spoof_and_error_redaction(tmp_path, monke
         body_text = body.decode("utf-8")
         assert secret_val not in body_text
         assert "[REDACTED" in body_text
+
+
+def test_http_session_state_queue_does_not_shadow_module():
+    import typing
+    from viralcutter_mcp.transports.http import _SessionState
+
+    http_src = (REPO_ROOT / "viralcutter_mcp" / "transports" / "http.py").read_text(encoding="utf-8")
+    assert "from __future__ import annotations" in http_src
+    assert "import queue as _queue" in http_src
+    assert typing.get_type_hints(_SessionState)["queue"].__name__ == "Queue"
+    assert _SessionState(session_id="py311-regression").queue.empty()
