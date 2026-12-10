@@ -1,0 +1,247 @@
+"""Tests for MCP Streamable HTTP transport (/mcp), auth/origin policy, SPA order, and runner banner."""
+
+import ast
+import json
+import os
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from viralcutter_mcp import PROTOCOL_VERSION
+from viralcutter_mcp.catalog import create_default_server
+from viralcutter_mcp.transports.http import StreamableHTTPHandler, create_mcp_router
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_http_session_lifecycle_post_get_delete(monkeypatch):
+    monkeypatch.delenv("VIRALCUTTER_MCP_TOKEN", raising=False)
+    monkeypatch.delenv("VIRALCUTTER_MCP_ALLOW_ANON", raising=False)
+
+    handler = StreamableHTTPHandler(server=create_default_server())
+
+    # 1. Initialize -> 200 + Mcp-Session-Id
+    init_body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": PROTOCOL_VERSION},
+        }
+    ).encode("utf-8")
+    code, hdrs, body = handler.handle_post_sync({}, init_body, client_host="127.0.0.1")
+    assert code == 200
+    sid = hdrs.get("Mcp-Session-Id")
+    assert sid
+    assert json.loads(body)["result"]["protocolVersion"] == PROTOCOL_VERSION
+
+    # 2. Notification -> 202 empty
+    notif_body = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode("utf-8")
+    code, _, body = handler.handle_post_sync(
+        {"Mcp-Session-Id": sid}, notif_body, client_host="127.0.0.1"
+    )
+    assert code == 202
+    assert body == b""
+
+    # 3. tools/list with valid session -> 200
+    tools_body = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).encode("utf-8")
+    code, _, body = handler.handle_post_sync(
+        {"Mcp-Session-Id": sid}, tools_body, client_host="127.0.0.1"
+    )
+    assert code == 200
+    assert len(json.loads(body)["result"]["tools"]) == 22
+
+    # 4. Unknown session -> 404
+    code, _, _ = handler.handle_post_sync(
+        {"Mcp-Session-Id": "unknown-sid"}, tools_body, client_host="127.0.0.1"
+    )
+    assert code == 404
+
+    # 5. GET /mcp metadata -> 200 SSE headers + DELETE /mcp terminates session
+    g_code, g_hdrs, session_obj = handler.handle_get_meta_sync(
+        {"Accept": "text/event-stream", "Mcp-Session-Id": sid},
+        client_host="127.0.0.1",
+    )
+    assert g_code == 200
+    assert g_hdrs["Content-Type"] == "text/event-stream"
+    assert session_obj.session_id == sid
+
+    d_code, _, d_body = handler.handle_delete_sync({"Mcp-Session-Id": sid}, client_host="127.0.0.1")
+    assert d_code == 200
+    assert json.loads(d_body)["status"] == "terminated"
+    assert session_obj.closed is True
+    assert session_obj.queue.get_nowait() is None
+
+    # 6. Using deleted session -> 404
+    code, _, _ = handler.handle_post_sync(
+        {"Mcp-Session-Id": sid}, tools_body, client_host="127.0.0.1"
+    )
+    assert code == 404
+
+
+def test_http_bearer_auth_and_loopback_proxy_policy(monkeypatch):
+    handler = StreamableHTTPHandler(server=create_default_server())
+    ping_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
+
+    # Token set -> require exact Bearer
+    monkeypatch.setenv("VIRALCUTTER_MCP_TOKEN", "super-secret-token-123")
+    code, _, _ = handler.handle_post_sync({}, ping_body, client_host="127.0.0.1")
+    assert code == 401
+
+    code, _, _ = handler.handle_post_sync(
+        {"Authorization": "Bearer wrong"}, ping_body, client_host="127.0.0.1"
+    )
+    assert code == 401
+
+    code, _, _ = handler.handle_post_sync(
+        {"Authorization": "Bearer super-secret-token-123"},
+        ping_body,
+        client_host="198.51.100.10",
+    )
+    assert code == 200
+
+    # Token unset -> loopback allowed only if NOT proxied
+    monkeypatch.delenv("VIRALCUTTER_MCP_TOKEN", raising=False)
+    monkeypatch.delenv("VIRALCUTTER_MCP_ALLOW_ANON", raising=False)
+
+    code, _, _ = handler.handle_post_sync({}, ping_body, client_host="127.0.0.1")
+    assert code == 200
+
+    code, _, _ = handler.handle_post_sync(
+        {"X-Forwarded-For": "203.0.113.5"}, ping_body, client_host="127.0.0.1"
+    )
+    assert code == 401
+
+    code, _, _ = handler.handle_post_sync(
+        {"CF-Connecting-IP": "203.0.113.5"}, ping_body, client_host="127.0.0.1"
+    )
+    assert code == 401
+
+    code, _, _ = handler.handle_post_sync({}, ping_body, client_host="203.0.113.5")
+    assert code == 401
+
+
+def test_http_origin_dns_rebinding_protection(monkeypatch):
+    monkeypatch.delenv("VIRALCUTTER_MCP_TOKEN", raising=False)
+    monkeypatch.delenv("VIRALCUTTER_MCP_ALLOWED_ORIGINS", raising=False)
+
+    handler = StreamableHTTPHandler(server=create_default_server())
+    ping_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
+
+    # Evil origin -> 403
+    code, _, _ = handler.handle_post_sync(
+        {"Origin": "https://evil.example.com"}, ping_body, client_host="127.0.0.1"
+    )
+    assert code == 403
+
+    # Allowed origins
+    for ok_origin in (
+        "http://localhost:5173",
+        "https://demo-tunnel.trycloudflare.com",
+        "https://abc123.ngrok-free.app",
+    ):
+        code, _, _ = handler.handle_post_sync(
+            {"Origin": ok_origin}, ping_body, client_host="127.0.0.1"
+        )
+        assert code == 200
+
+    # Extra allowed origin via env
+    monkeypatch.setenv("VIRALCUTTER_MCP_ALLOWED_ORIGINS", "https://trusted.antigravity.dev")
+    code, _, _ = handler.handle_post_sync(
+        {"Origin": "https://trusted.antigravity.dev"}, ping_body, client_host="127.0.0.1"
+    )
+    assert code == 200
+
+
+def test_http_get_rejects_non_sse_accept(monkeypatch):
+    monkeypatch.delenv("VIRALCUTTER_MCP_TOKEN", raising=False)
+    handler = StreamableHTTPHandler(server=create_default_server())
+    code, hdrs, _ = handler.handle_get_meta_sync(
+        {"Accept": "application/json"}, client_host="127.0.0.1"
+    )
+    assert code == 405
+    assert "POST" in hdrs["Allow"]
+
+
+def test_fastapi_main_mounts_mcp_before_spa_catch_all():
+    main_py = (REPO_ROOT / "webui" / "backend" / "main.py").read_text(encoding="utf-8")
+    mcp_idx = main_py.index("create_mcp_router")
+    spa_idx = main_py.index("@app.get(\"/{full_path:path}\")")
+    assert mcp_idx < spa_idx, "/mcp router must be mounted BEFORE the React SPA catch-all route"
+    ast.parse(main_py)
+
+
+def test_create_mcp_router_registers_post_get_delete(monkeypatch):
+    import sys
+    import types
+
+    registered_routes = []
+
+    class _FakeAPIRouter:
+        def post(self, path):
+            def _dec(fn):
+                registered_routes.append(("POST", path, fn))
+                return fn
+            return _dec
+
+        def get(self, path):
+            def _dec(fn):
+                registered_routes.append(("GET", path, fn))
+                return fn
+            return _dec
+
+        def delete(self, path):
+            def _dec(fn):
+                registered_routes.append(("DELETE", path, fn))
+                return fn
+            return _dec
+
+    fake_fastapi = types.ModuleType("fastapi")
+    fake_fastapi.APIRouter = _FakeAPIRouter
+    fake_fastapi.Request = object
+    fake_fastapi.Response = object
+    fake_responses = types.ModuleType("fastapi.responses")
+    fake_responses.StreamingResponse = object
+
+    monkeypatch.setitem(sys.modules, "fastapi", fake_fastapi)
+    monkeypatch.setitem(sys.modules, "fastapi.responses", fake_responses)
+
+    router = create_mcp_router(create_default_server())
+    assert router is not None
+    assert [(m, p) for m, p, _ in registered_routes] == [
+        ("POST", "/mcp"),
+        ("GET", "/mcp"),
+        ("DELETE", "/mcp"),
+    ]
+
+
+def test_runner_autogenerates_and_restores_mcp_token(monkeypatch, capsys):
+    monkeypatch.delenv("VIRALCUTTER_MCP_TOKEN", raising=False)
+    from webui.runner import build_cli_parser, launch_modern_webui
+
+    mock_tunnel_cls = MagicMock()
+    mock_tunnel_inst = MagicMock()
+    mock_tunnel_cls.return_value = mock_tunnel_inst
+    mock_tunnel_inst.start.return_value = "https://mcp-demo.trycloudflare.com"
+
+    captured_token_during_run = []
+
+    def _fake_uvicorn(*args, **kwargs):
+        captured_token_during_run.append(os.environ.get("VIRALCUTTER_MCP_TOKEN"))
+
+    with patch("webui.runner.CloudflaredTunnel", mock_tunnel_cls), \
+         patch("webui.runner.ensure_frontend_built"), \
+         patch("webui.backend.config.ensure_directories"), \
+         patch.dict("sys.modules", {"uvicorn": MagicMock(run=_fake_uvicorn)}):
+        parser = build_cli_parser()
+        args = parser.parse_args(["--colab", "--tunnel", "cloudflare"])
+        launch_modern_webui(args, host="0.0.0.0", port=7860, tunnel_type="cloudflare")
+
+    assert len(captured_token_during_run) == 1
+    assert captured_token_during_run[0] and len(captured_token_during_run[0]) >= 20
+    assert "VIRALCUTTER_MCP_TOKEN" not in os.environ
+
+    out = capsys.readouterr().out
+    assert "https://mcp-demo.trycloudflare.com/mcp" in out
+    assert captured_token_during_run[0] in out
