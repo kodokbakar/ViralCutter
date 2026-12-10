@@ -1,7 +1,5 @@
 """Streamable HTTP (/mcp) transport handler and lazy FastAPI router."""
 
-from __future__ import annotations
-
 import asyncio
 import json
 import queue as _queue
