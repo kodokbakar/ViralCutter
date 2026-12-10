@@ -251,8 +251,34 @@ def test_fastapi_main_mounts_mcp_before_spa_catch_all():
 
 
 def test_create_mcp_router_registers_post_get_delete(monkeypatch):
+    import importlib.util
     import sys
     import types
+
+    if (
+        importlib.util.find_spec("fastapi") is not None
+        and importlib.util.find_spec("httpx") is not None
+    ):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        monkeypatch.delenv("VIRALCUTTER_MCP_TOKEN", raising=False)
+        monkeypatch.delenv("VIRALCUTTER_MCP_ALLOW_ANON", raising=False)
+        app = FastAPI()
+        app.include_router(create_mcp_router(create_default_server()))
+        resp = TestClient(app).post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": PROTOCOL_VERSION},
+            },
+        )
+        assert resp.status_code == 200
+
+    class _StubRequest:
+        pass
 
     registered_routes = []
 
@@ -277,7 +303,7 @@ def test_create_mcp_router_registers_post_get_delete(monkeypatch):
 
     fake_fastapi = types.ModuleType("fastapi")
     fake_fastapi.APIRouter = _FakeAPIRouter
-    fake_fastapi.Request = object
+    fake_fastapi.Request = _StubRequest
     fake_fastapi.Response = object
     fake_responses = types.ModuleType("fastapi.responses")
     fake_responses.StreamingResponse = object
@@ -292,6 +318,10 @@ def test_create_mcp_router_registers_post_get_delete(monkeypatch):
         ("GET", "/mcp"),
         ("DELETE", "/mcp"),
     ]
+    for _method, _path, fn in registered_routes:
+        req_ann = fn.__annotations__["request"]
+        assert not isinstance(req_ann, str)
+        assert req_ann is _StubRequest
 
 
 def test_runner_autogenerates_and_restores_mcp_token(monkeypatch, capsys):
@@ -400,7 +430,7 @@ def test_http_session_state_queue_does_not_shadow_module():
     from viralcutter_mcp.transports.http import _SessionState
 
     http_src = (REPO_ROOT / "viralcutter_mcp" / "transports" / "http.py").read_text(encoding="utf-8")
-    assert "from __future__ import annotations" in http_src
+    assert "from __future__ import annotations" not in http_src
     assert "import queue as _queue" in http_src
     assert typing.get_type_hints(_SessionState)["queue"].__name__ == "Queue"
     assert _SessionState(session_id="py311-regression").queue.empty()
