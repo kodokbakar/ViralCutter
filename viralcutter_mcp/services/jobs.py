@@ -149,6 +149,11 @@ def prepare_video(
         raise ValidationError(
             "Provide one of: url, video_path, gdrive_url, gdrive_file_id, or project_name"
         )
+    if project_name and any([url, gdrive_url, gdrive_file_id]):
+        raise ValidationError(
+            "project_name cannot be combined with url, gdrive_url, or gdrive_file_id; "
+            "use project_name only for existing projects or naming a local video_path import"
+        )
 
     resolved_video: Optional[str] = None
     resolved_proj_path: Optional[str] = None

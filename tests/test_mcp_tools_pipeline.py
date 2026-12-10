@@ -1,6 +1,5 @@
 """Tests for MCP pipeline tools, float coercion, security boundaries, and CLI hooks."""
 
-import ast
 import json
 import sys
 import threading
@@ -337,6 +336,15 @@ def test_prepare_render_reburn_with_mocked_job_manager(tmp_path, monkeypatch):
     assert started_requests[-1]["transcribe_only"] is True
     assert started_requests[-1]["ai_backend"] == "manual"
 
+    # Reject combining project_name with url / gdrive_url / gdrive_file_id
+    for bad_kwargs in (
+        {"project_name": "job_proj", "url": "https://youtube.com/watch?v=abc"},
+        {"project_name": "job_proj", "gdrive_url": "https://drive.google.com/file/d/123"},
+        {"project_name": "job_proj", "gdrive_file_id": "file123"},
+    ):
+        with pytest.raises(ValidationError):
+            jobs.prepare_video(**bad_kwargs)
+
     with pytest.raises(FileNotFoundError):
         jobs.render_clips(project_name="job_proj")
 
@@ -359,18 +367,261 @@ def test_prepare_render_reburn_with_mocked_job_manager(tmp_path, monkeypatch):
     assert cancel_res["cancelled"] is True
 
 
-def test_main_improved_and_jobs_schema_hooks():
-    main_src = (REPO_ROOT / "main_improved.py").read_text(encoding="utf-8")
-    ast.parse(main_src)
-    assert "--transcribe-only" in main_src
-    assert "--use-existing-segments" in main_src
-    assert "def _load_existing_viral_segments" in main_src
-    assert "pre_refined" in main_src
-    assert "segments_to_splice" in main_src
+def _load_main_improved_with_stubs(monkeypatch):
+    """Import main_improved with lightweight stubs for heavy optional GPU/CV deps."""
+    import importlib
 
-    jobs_src = (REPO_ROOT / "webui" / "backend" / "schemas" / "jobs.py").read_text(encoding="utf-8")
-    ast.parse(jobs_src)
-    assert "transcribe_only: bool" in jobs_src
-    assert "use_existing_segments: bool" in jobs_src
-    assert "--transcribe-only" in jobs_src
-    assert "--use-existing-segments" in jobs_src
+    script_stubs = {}
+    for mod_name in (
+        "scripts.download_video",
+        "scripts.transcribe_video",
+        "scripts.create_viral_segments",
+        "scripts.cut_segments",
+        "scripts.preserve_segments",
+        "scripts.refine_segments",
+        "scripts.transcribe_cuts",
+        "scripts.adjust_subtitles",
+        "scripts.burn_subtitles",
+        "scripts.subtitle_fonts",
+        "scripts.watermark",
+        "scripts.save_json",
+        "scripts.organize_output",
+        "scripts.translate_json",
+        "scripts.smart_clipping",
+        "scripts.gaming_scorer",
+        "scripts.gaming_facecam_detector",
+        "scripts.gaming_split",
+        "scripts.edit_video",
+        "scripts.broll_renderer",
+    ):
+        m = MagicMock()
+        m.__name__ = mod_name
+        script_stubs[mod_name] = m
+        monkeypatch.setitem(sys.modules, mod_name, m)
+
+    script_stubs["scripts.subtitle_fonts"].DEFAULT_FONT_ID = "montserrat_extrabold"
+    script_stubs["scripts.subtitle_fonts"].resolve_font.return_value = {
+        "id": "montserrat_extrabold",
+        "family": "Montserrat",
+        "filename": "Montserrat-ExtraBold.ttf",
+    }
+    script_stubs["scripts.watermark"].build_config.return_value = {"mode": "disabled"}
+    script_stubs["scripts.gaming_split"].is_vertical_video.return_value = False
+    script_stubs["scripts.gaming_split"].get_max_render_workers.return_value = 1
+
+    i18n_pkg = types.ModuleType("i18n")
+    i18n_mod = types.ModuleType("i18n.i18n")
+    i18n_mod.I18nAuto = lambda: (lambda s: s)
+    monkeypatch.setitem(sys.modules, "i18n", i18n_pkg)
+    monkeypatch.setitem(sys.modules, "i18n.i18n", i18n_mod)
+
+    sys.modules.pop("main_improved", None)
+    main_mod = importlib.import_module("main_improved")
+    return main_mod, script_stubs
+
+
+def test_main_improved_transcribe_only_behavior(tmp_path, monkeypatch, capsys):
+    proj = _make_sample_project(tmp_path, "to_proj")
+    main_mod, stubs = _load_main_improved_with_stubs(monkeypatch)
+    monkeypatch.setattr(main_mod, "extract_cached_audio", lambda *_a, **_kw: None)
+    stubs["scripts.transcribe_video"].transcribe.return_value = (str(proj / "input.srt"), str(proj / "input.tsv"))
+
+    monkeypatch.setattr("builtins.input", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("input() called")))
+    monkeypatch.setattr(sys, "argv", ["main_improved.py", "--project-path", str(proj), "--transcribe-only"])
+
+    with pytest.raises(SystemExit) as exc:
+        main_mod.main()
+    assert exc.value.code == 0
+
+    stubs["scripts.transcribe_video"].transcribe.assert_called_once()
+    stubs["scripts.create_viral_segments"].create.assert_not_called()
+    stubs["scripts.cut_segments"].cut.assert_not_called()
+    out = capsys.readouterr().out
+    assert "Process completed!" in out
+
+
+def test_main_improved_use_existing_segments_and_refine_guard(tmp_path, monkeypatch):
+    monkeypatch.setenv("VIRALCUTTER_OUTPUT_DIR", str(tmp_path))
+
+    # Prepare all project fixtures BEFORE stubbing scripts.* modules
+    proj_pod = _make_sample_project(tmp_path, "pod_existing")
+    segments.save_viral_segments("pod_existing", [{"title": "Clip", "start_time": 0, "end_time": 20}])
+
+    proj_sc = _make_sample_project(tmp_path, "sc_existing")
+    segments.save_viral_segments(
+        "sc_existing",
+        [
+            {
+                "title": "Spliced",
+                "hook": {"start_time": 0, "end_time": 5, "text": "a"},
+                "core": {"start_time": 12, "end_time": 17, "text": "b"},
+                "payoff": {"start_time": 20, "end_time": 22, "text": "c"},
+            }
+        ],
+    )
+
+    proj_gm = _make_sample_project(tmp_path, "gm_existing")
+    (proj_gm / "viral_segments.json").write_text(
+        json.dumps({"segments": [{"title": "Clutch", "start_time": 0.0, "end_time": 20.0, "duration": 20.0, "score": 90}]}),
+        encoding="utf-8",
+    )
+
+    proj_missing = _make_sample_project(tmp_path, "missing_segs")
+
+    # 1. Podcast with pre_refined=True skips create_viral_segments AND Step 3.6 refine_segments
+    main_mod, stubs = _load_main_improved_with_stubs(monkeypatch)
+    monkeypatch.setattr(main_mod, "extract_cached_audio", lambda *_a, **_kw: None)
+    stubs["scripts.transcribe_video"].transcribe.return_value = (str(proj_pod / "input.srt"), str(proj_pod / "input.tsv"))
+    monkeypatch.setattr("builtins.input", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("input() called")))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["main_improved.py", "--project-path", str(proj_pod), "--use-existing-segments", "--workflow", "2", "--skip-prompts"],
+    )
+    with pytest.raises(SystemExit) as exc:
+        main_mod.main()
+    assert exc.value.code == 0
+    stubs["scripts.create_viral_segments"].create.assert_not_called()
+    stubs["scripts.refine_segments"].refine_to_sentence_boundaries.assert_not_called()
+    stubs["scripts.cut_segments"].cut.assert_called_once()
+
+    # 2. Smart clipping with segments_to_splice skips smart_clipping pipeline AND Step 3.6
+    main_mod, stubs = _load_main_improved_with_stubs(monkeypatch)
+    monkeypatch.setattr(main_mod, "extract_cached_audio", lambda *_a, **_kw: None)
+    stubs["scripts.transcribe_video"].transcribe.return_value = (str(proj_sc / "input.srt"), str(proj_sc / "input.tsv"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "main_improved.py",
+            "--project-path",
+            str(proj_sc),
+            "--smart-clipping",
+            "--use-existing-segments",
+            "--workflow",
+            "2",
+            "--skip-prompts",
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        main_mod.main()
+    assert exc.value.code == 0
+    stubs["scripts.smart_clipping"].run_smart_clipping_pipeline.assert_not_called()
+    stubs["scripts.refine_segments"].refine_to_sentence_boundaries.assert_not_called()
+
+    # 3. Gaming mode with viral_segments.json skips gaming_scorer AND Step 3.6
+    main_mod, stubs = _load_main_improved_with_stubs(monkeypatch)
+    monkeypatch.setattr(main_mod, "extract_cached_audio", lambda *_a, **_kw: None)
+    stubs["scripts.transcribe_video"].transcribe.return_value = (str(proj_gm / "input.srt"), str(proj_gm / "input.tsv"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "main_improved.py",
+            "--project-path",
+            str(proj_gm),
+            "--pipeline-mode",
+            "gaming",
+            "--use-existing-segments",
+            "--workflow",
+            "2",
+            "--skip-prompts",
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        main_mod.main()
+    assert exc.value.code == 0
+    stubs["scripts.gaming_scorer"].run_gaming_clipping_pipeline.assert_not_called()
+    stubs["scripts.refine_segments"].refine_to_sentence_boundaries.assert_not_called()
+
+    # 4. Missing viral_segments with --use-existing-segments in workflow 1 exits 1
+    main_mod, stubs = _load_main_improved_with_stubs(monkeypatch)
+    monkeypatch.setattr(main_mod, "extract_cached_audio", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["main_improved.py", "--project-path", str(proj_missing), "--use-existing-segments", "--workflow", "1"],
+    )
+    with pytest.raises(SystemExit) as exc:
+        main_mod.main()
+    assert exc.value.code == 1
+
+    # 5. Missing viral_segments with --use-existing-segments in workflow 3 / --burn-only does NOT exit 1
+    for extra_flags in (["--workflow", "3"], ["--burn-only"]):
+        main_mod, stubs = _load_main_improved_with_stubs(monkeypatch)
+        monkeypatch.setattr(main_mod, "extract_cached_audio", lambda *_a, **_kw: None)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["main_improved.py", "--project-path", str(proj_missing), "--use-existing-segments", "--skip-prompts", *extra_flags],
+        )
+        main_mod.main()
+        stubs["scripts.burn_subtitles"].burn.assert_called_once()
+
+
+def test_job_run_request_to_cli_args_mcp_flags(monkeypatch):
+    import importlib
+
+    try:
+        import pydantic  # noqa: F401
+    except ImportError:
+        pydantic_stub = types.ModuleType("pydantic")
+
+        class _BaseModel:
+            def __init__(self, **kwargs):
+                for cls in reversed(type(self).__mro__):
+                    for k, v in cls.__dict__.items():
+                        if k.startswith("_") or callable(v) or isinstance(v, property):
+                            continue
+                        if isinstance(v, _FieldDefault):
+                            setattr(self, k, v.make())
+                        else:
+                            setattr(self, k, v)
+                    for k in getattr(cls, "__annotations__", {}):
+                        if not hasattr(self, k) and k in cls.__dict__:
+                            setattr(self, k, cls.__dict__[k])
+                        elif k == "_temp_files":
+                            setattr(self, k, [])
+                for k, v in kwargs.items():
+                    setattr(self, k, v)
+
+        class _FieldDefault:
+            def __init__(self, default=None, default_factory=None):
+                self.default = default
+                self.default_factory = default_factory
+
+            def make(self):
+                return self.default_factory() if self.default_factory else self.default
+
+        pydantic_stub.BaseModel = _BaseModel
+        pydantic_stub.Field = lambda default=None, **kw: _FieldDefault(default=default)
+        pydantic_stub.PrivateAttr = lambda default_factory=list, **kw: _FieldDefault(default_factory=default_factory)
+        monkeypatch.setitem(sys.modules, "pydantic", pydantic_stub)
+
+    try:
+        import fastapi  # noqa: F401
+    except ImportError:
+        fastapi_stub = types.ModuleType("fastapi")
+        fastapi_stub.HTTPException = Exception
+        fastapi_stub.status = types.SimpleNamespace(HTTP_400_BAD_REQUEST=400, HTTP_403_FORBIDDEN=403, HTTP_404_NOT_FOUND=404)
+        monkeypatch.setitem(sys.modules, "fastapi", fastapi_stub)
+
+    gs_stub = types.ModuleType("scripts.gaming_split")
+    gs_stub.is_vertical_video = lambda *_a, **_kw: False
+    monkeypatch.setitem(sys.modules, "scripts.gaming_split", gs_stub)
+
+    sys.modules.pop("webui.backend.schemas.jobs", None)
+    jobs_schema_mod = importlib.import_module("webui.backend.schemas.jobs")
+
+    req = jobs_schema_mod.JobRunRequest(
+        input_source="existing",
+        project_path="/tmp/demo",
+        transcribe_only=True,
+        use_existing_segments=True,
+        ai_backend="manual",
+    )
+    cli = req.to_cli_args(python_exec="python3", script_path="main_improved.py")
+    assert "--transcribe-only" in cli
+    assert "--use-existing-segments" in cli
+    assert "--ai-backend" in cli
+    assert cli[cli.index("--ai-backend") + 1] == "manual"

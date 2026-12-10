@@ -135,16 +135,39 @@ def test_http_origin_dns_rebinding_protection(monkeypatch):
     )
     assert code == 403
 
-    # Allowed origins
-    for ok_origin in (
-        "http://localhost:5173",
-        "https://demo-tunnel.trycloudflare.com",
-        "https://abc123.ngrok-free.app",
-    ):
-        code, _, _ = handler.handle_post_sync(
-            {"Origin": ok_origin}, ping_body, client_host="127.0.0.1"
-        )
-        assert code == 200
+    # Cross-origin tunnel attack against localhost Host -> 403
+    code, _, _ = handler.handle_post_sync(
+        {"Origin": "https://attacker.trycloudflare.com", "Host": "127.0.0.1:7860"},
+        ping_body,
+        client_host="127.0.0.1",
+    )
+    assert code == 403
+
+    # Allowed origins: localhost, matching Host / X-Forwarded-Host, or VIRALCUTTER_MCP_ALLOWED_ORIGINS
+    code, _, _ = handler.handle_post_sync(
+        {"Origin": "http://localhost:5173", "Host": "127.0.0.1:7860"},
+        ping_body,
+        client_host="127.0.0.1",
+    )
+    assert code == 200
+
+    code, _, _ = handler.handle_post_sync(
+        {"Origin": "https://my-app.trycloudflare.com", "Host": "my-app.trycloudflare.com"},
+        ping_body,
+        client_host="127.0.0.1",
+    )
+    assert code == 200
+
+    code, _, _ = handler.handle_post_sync(
+        {
+            "Origin": "https://my-app.trycloudflare.com",
+            "Host": "127.0.0.1:7860",
+            "X-Forwarded-Host": "my-app.trycloudflare.com",
+        },
+        ping_body,
+        client_host="127.0.0.1",
+    )
+    assert code == 200
 
     # Extra allowed origin via env
     monkeypatch.setenv("VIRALCUTTER_MCP_ALLOWED_ORIGINS", "https://trusted.antigravity.dev")
@@ -162,6 +185,61 @@ def test_http_get_rejects_non_sse_accept(monkeypatch):
     )
     assert code == 405
     assert "POST" in hdrs["Allow"]
+
+
+def test_http_cannot_spoof_transport_mode_to_bypass_path_security(tmp_path, monkeypatch):
+    monkeypatch.delenv("VIRALCUTTER_MCP_TOKEN", raising=False)
+    virals_dir = tmp_path / "virals"
+    virals_dir.mkdir()
+    monkeypatch.setenv("VIRALCUTTER_OUTPUT_DIR", str(virals_dir))
+
+    outside_video = tmp_path / "host_secret_outside.mp4"
+    outside_video.write_bytes(b"fake-video")
+
+    server = create_default_server()
+    handler = StreamableHTTPHandler(server=server)
+
+    # 1. HTTP caller trying to spoof transport_mode="stdio" is rejected at schema validation (-32602)
+    spoof_body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "prepare_video",
+                "arguments": {"video_path": str(outside_video), "transport_mode": "stdio"},
+            },
+        }
+    ).encode("utf-8")
+    code, _, body = handler.handle_post_sync({}, spoof_body, client_host="127.0.0.1")
+    assert code == 200
+    resp = json.loads(body)
+    assert resp["error"]["code"] == -32602
+
+    # 2. Defense-in-depth: even at protocol._prepare_tool_call, transport_mode is forcibly overwritten
+    _fn, kwargs = server.protocol._prepare_tool_call(
+        {"name": "prepare_video", "arguments": {"video_path": str(outside_video)}},
+        {"transport_mode": "http"},
+    )
+    assert kwargs["transport_mode"] == "http"
+
+    # 3. Attempting to access outside_video via HTTP transport fails SecurityError inside tool call
+    http_body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "prepare_video",
+                "arguments": {"video_path": str(outside_video)},
+            },
+        }
+    ).encode("utf-8")
+    code, _, body = handler.handle_post_sync({}, http_body, client_host="127.0.0.1")
+    assert code == 200
+    resp2 = json.loads(body)
+    assert resp2["result"]["isError"] is True
+    assert "outside allowed directories" in resp2["result"]["structuredContent"]["error"]
 
 
 def test_fastapi_main_mounts_mcp_before_spa_catch_all():

@@ -250,7 +250,7 @@ class MCPProtocolHandler:
 
         call_kwargs = dict(arguments)
         sig = inspect.signature(tool.handler)
-        if "transport_mode" in sig.parameters and "transport_mode" not in call_kwargs:
+        if "transport_mode" in sig.parameters:
             call_kwargs["transport_mode"] = ctx.get("transport_mode", "stdio")
         return tool.handler, call_kwargs
 

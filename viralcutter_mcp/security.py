@@ -14,12 +14,6 @@ ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".bmp"}
 ALLOWED_SUBTITLE_EXTENSIONS = {".srt", ".vtt", ".ass", ".json"}
 FORBIDDEN_FILENAMES = {"api_config.json", "credentials.json", "token_drive.json", ".env"}
 
-_DEFAULT_TUNNEL_ORIGIN_SUFFIXES = (
-    ".trycloudflare.com",
-    ".ngrok-free.app",
-    ".ngrok.io",
-)
-
 
 class ValidationError(ValueError):
     """Raised when user-supplied parameters or filenames fail validation."""
@@ -325,11 +319,18 @@ def validate_origin_header(headers: Dict[str, str], host_header: str = "") -> Tu
     if origin_host in {"localhost", "127.0.0.1", "::1"}:
         return True, ""
 
-    effective_host = _strip_port(host_header or _get_header_ci(headers, "host"))
-    if effective_host and origin_host == effective_host:
-        return True, ""
+    candidate_hosts = set()
+    for raw_h in (
+        host_header,
+        _get_header_ci(headers, "x-forwarded-host"),
+        _get_header_ci(headers, "host"),
+    ):
+        for part in str(raw_h or "").split(","):
+            h = _strip_port(part)
+            if h:
+                candidate_hosts.add(h)
 
-    if any(origin_host.endswith(suffix) for suffix in _DEFAULT_TUNNEL_ORIGIN_SUFFIXES):
+    if origin_host in candidate_hosts:
         return True, ""
 
     extra_raw = os.environ.get("VIRALCUTTER_MCP_ALLOWED_ORIGINS", "")

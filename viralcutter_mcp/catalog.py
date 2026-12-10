@@ -105,7 +105,7 @@ def build_registry() -> Registry:
         ToolDef(
             name="get_system_info",
             description="Get ViralCutter runtime diagnostics: paths, ffmpeg/GPU/CUDA/package availability, and active job.",
-            input_schema={"type": "object", "properties": {}},
+            input_schema={"type": "object", "additionalProperties": False, "properties": {}},
             handler=projects.get_system_info,
         )
     )
@@ -115,7 +115,7 @@ def build_registry() -> Registry:
         ToolDef(
             name="list_projects",
             description="List all ViralCutter projects under VIRALS_DIR (newest first) with transcript/segment/clip counts.",
-            input_schema={"type": "object", "properties": {}},
+            input_schema={"type": "object", "additionalProperties": False, "properties": {}},
             handler=projects.list_projects,
         )
     )
@@ -127,6 +127,7 @@ def build_registry() -> Registry:
             description="Get detailed metadata, transcript files, viral segments, subtitle files, and burned clips for a project.",
             input_schema={
                 "type": "object",
+                "additionalProperties": False,
                 "required": ["project_name"],
                 "properties": {
                     "project_name": {"type": "string", "minLength": 1},
@@ -143,6 +144,7 @@ def build_registry() -> Registry:
             description="Safely rename an existing project folder inside VIRALS_DIR.",
             input_schema={
                 "type": "object",
+                "additionalProperties": False,
                 "required": ["project_name", "new_name"],
                 "properties": {
                     "project_name": {"type": "string", "minLength": 1},
@@ -160,6 +162,7 @@ def build_registry() -> Registry:
             description="Permanently delete a project folder (requires confirm=true).",
             input_schema={
                 "type": "object",
+                "additionalProperties": False,
                 "required": ["project_name", "confirm"],
                 "properties": {
                     "project_name": {"type": "string", "minLength": 1},
@@ -177,6 +180,7 @@ def build_registry() -> Registry:
             description="Build a downloadable ZIP archive containing cuts, final clips, burned_sub, and configs.",
             input_schema={
                 "type": "object",
+                "additionalProperties": False,
                 "required": ["project_name"],
                 "properties": {
                     "project_name": {"type": "string", "minLength": 1},
@@ -193,6 +197,7 @@ def build_registry() -> Registry:
             description="List finalized burned clips for a project with scores, hook titles, durations, and rubric breakdowns.",
             input_schema={
                 "type": "object",
+                "additionalProperties": False,
                 "required": ["project_name"],
                 "properties": {
                     "project_name": {"type": "string", "minLength": 1},
@@ -209,6 +214,7 @@ def build_registry() -> Registry:
             description="List video files available on Google Drive (Colab mount or configured OAuth).",
             input_schema={
                 "type": "object",
+                "additionalProperties": False,
                 "properties": {
                     "query": {"type": "string"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200},
@@ -226,6 +232,7 @@ def build_registry() -> Registry:
             description="Step 1 of zero-API-key pipeline: download/import video and run WhisperX transcription only (--transcribe-only).",
             input_schema={
                 "type": "object",
+                "additionalProperties": False,
                 "properties": {
                     "url": {"type": "string"},
                     "video_path": {"type": "string"},
@@ -253,6 +260,7 @@ def build_registry() -> Registry:
             description="Read project transcript in tagged (XXs) chunks with 10% overlap, word-level JSON, segments, or SRT.",
             input_schema={
                 "type": "object",
+                "additionalProperties": False,
                 "required": ["project_name"],
                 "properties": {
                     "project_name": {"type": "string", "minLength": 1},
@@ -273,6 +281,7 @@ def build_registry() -> Registry:
             description="Get ViralCutter editorial rules, JSON schema, 5-dimension virality rubric, and B-roll template catalog for podcast, smart_clipping, or gaming.",
             input_schema={
                 "type": "object",
+                "additionalProperties": False,
                 "properties": {
                     "mode": {"type": "string", "enum": ["podcast", "smart_clipping", "gaming"]},
                     "min_duration": {"type": "integer", "minimum": 5},
@@ -291,6 +300,7 @@ def build_registry() -> Registry:
             description="Run offline multimodal gaming detectors (audio RMS spikes, shout keywords, facecam reactions) and generate candidate windows.",
             input_schema={
                 "type": "object",
+                "additionalProperties": False,
                 "required": ["project_name"],
                 "properties": {
                     "project_name": {"type": "string", "minLength": 1},
@@ -310,7 +320,7 @@ def build_registry() -> Registry:
         ToolDef(
             name="list_broll_templates",
             description="List all HTML motion B-roll overlay templates and their sample data schemas.",
-            input_schema={"type": "object", "properties": {}},
+            input_schema={"type": "object", "additionalProperties": False, "properties": {}},
             handler=transcript.list_broll_templates,
         )
     )
@@ -320,7 +330,7 @@ def build_registry() -> Registry:
         ToolDef(
             name="list_subtitle_presets",
             description="List all built-in subtitle styling presets and bundled font IDs.",
-            input_schema={"type": "object", "properties": {}},
+            input_schema={"type": "object", "additionalProperties": False, "properties": {}},
             handler=transcript.list_subtitle_presets,
         )
     )
@@ -332,6 +342,7 @@ def build_registry() -> Registry:
             description="Validate, float-coerce, normalize rubric/hook/B-roll, and atomically write viral_segments.txt & viral_segments.json.",
             input_schema={
                 "type": "object",
+                "additionalProperties": False,
                 "required": ["project_name", "segments"],
                 "properties": {
                     "project_name": {"type": "string", "minLength": 1},
@@ -356,6 +367,7 @@ def build_registry() -> Registry:
             description="Cut, face-track/split-screen frame, apply watermark/B-roll, and burn subtitles using pre-saved viral_segments.",
             input_schema={
                 "type": "object",
+                "additionalProperties": False,
                 "required": ["project_name"],
                 "properties": {
                     "project_name": {"type": "string", "minLength": 1},
@@ -400,6 +412,7 @@ def build_registry() -> Registry:
             description="Re-burn edited subtitles, preset styles, hook headers, or watermarks on an existing rendered project (Workflow 3).",
             input_schema={
                 "type": "object",
+                "additionalProperties": False,
                 "required": ["project_name"],
                 "properties": {
                     "project_name": {"type": "string", "minLength": 1},
@@ -429,6 +442,7 @@ def build_registry() -> Registry:
             description="List subtitle files in project subs/ or parse cues from a specific .json/.srt/.vtt/.ass file.",
             input_schema={
                 "type": "object",
+                "additionalProperties": False,
                 "required": ["project_name"],
                 "properties": {
                     "project_name": {"type": "string", "minLength": 1},
@@ -446,6 +460,7 @@ def build_registry() -> Registry:
             description="Safely update subtitle cues or segments in a clip subtitle file under proj_dir/subs/.",
             input_schema={
                 "type": "object",
+                "additionalProperties": False,
                 "required": ["project_name", "filename"],
                 "properties": {
                     "project_name": {"type": "string", "minLength": 1},
@@ -465,6 +480,7 @@ def build_registry() -> Registry:
             description="Check status, stage, percent, elapsed time, and output_dir for a background pipeline job.",
             input_schema={
                 "type": "object",
+                "additionalProperties": False,
                 "properties": {
                     "job_id": {"type": "string"},
                 },
@@ -480,6 +496,7 @@ def build_registry() -> Registry:
             description="Read cursor-paginated, secret-redacted job log events.",
             input_schema={
                 "type": "object",
+                "additionalProperties": False,
                 "properties": {
                     "job_id": {"type": "string"},
                     "cursor": {"type": "integer", "minimum": 0},
@@ -497,6 +514,7 @@ def build_registry() -> Registry:
             description="Cancel an active background ViralCutter pipeline job.",
             input_schema={
                 "type": "object",
+                "additionalProperties": False,
                 "properties": {
                     "job_id": {"type": "string"},
                 },

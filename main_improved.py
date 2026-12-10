@@ -558,11 +558,12 @@ def main():
 
             if use_existing_flag:
                 loaded_segs, loaded_path = _load_existing_viral_segments(project_folder_anticipated)
-                if not loaded_segs or not loaded_segs.get("segments"):
+                if loaded_segs and loaded_segs.get("segments"):
+                    viral_segments = loaded_segs
+                    print(i18n("Loaded existing viral segments from {}. Skipping configuration prompts.").format(loaded_path))
+                elif workflow_choice != "3" and not burn_only_mode:
                     print(i18n("Error: --use-existing-segments specified, but no valid segments found in {}.").format(project_folder_anticipated), flush=True)
                     sys.exit(1)
-                viral_segments = loaded_segs
-                print(i18n("Loaded existing viral segments from {}. Skipping configuration prompts.").format(loaded_path))
             elif manual_skip_flag:
                 loaded_segs, loaded_path = _load_existing_viral_segments(project_folder_anticipated)
                 if loaded_segs and loaded_segs.get("segments"):
@@ -711,7 +712,7 @@ def main():
                     print(i18n("Gemini API Key not found in api_config.json or arguments."))
                     api_key = input(i18n("Enter your Gemini API Key: ")).strip()
     # Workflow & Face Config Inputs
-    workflow_choice = args.workflow
+    workflow_choice = "3" if burn_only_mode else args.workflow
     face_model = args.face_model
     face_mode = args.face_mode
     if getattr(args, "pipeline_mode", "podcast") == "gaming" and args.orientation == "9:16":
