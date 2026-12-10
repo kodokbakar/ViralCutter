@@ -323,3 +323,73 @@ def test_runner_autogenerates_and_restores_mcp_token(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "https://mcp-demo.trycloudflare.com/mcp" in out
     assert captured_token_during_run[0] in out
+
+
+def test_http_cross_origin_all_methods_spoof_and_error_redaction(tmp_path, monkeypatch):
+    monkeypatch.setenv("VIRALCUTTER_MCP_TOKEN", "http-secret-token-xyz")
+    monkeypatch.setenv("VIRALCUTTER_OUTPUT_DIR", str(tmp_path))
+
+    handler = StreamableHTTPHandler(server=create_default_server())
+    auth_hdr = "Bearer http-secret-token-xyz"
+    ping_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
+
+    # Cross-origin tunnel Origin rejected with 403 across POST, GET, and DELETE
+    evil_headers = {
+        "Authorization": auth_hdr,
+        "Origin": "https://attacker.trycloudflare.com",
+        "Host": "127.0.0.1:7860",
+        "Accept": "text/event-stream",
+        "Mcp-Session-Id": "any-sid",
+    }
+    assert handler.handle_post_sync(evil_headers, ping_body, client_host="127.0.0.1")[0] == 403
+    assert handler.handle_get_meta_sync(evil_headers, client_host="127.0.0.1")[0] == 403
+    assert handler.handle_delete_sync(evil_headers, client_host="127.0.0.1")[0] == 403
+
+    # Non-http(s) Origin scheme rejected with 403
+    for bad_origin in ("javascript:alert(1)", "file://localhost"):
+        code, _, _ = handler.handle_post_sync(
+            {"Authorization": auth_hdr, "Origin": bad_origin},
+            ping_body,
+            client_host="127.0.0.1",
+        )
+        assert code == 403
+
+    # transport_mode spoof rejected (-32602) on render_clips and reburn_subtitles too
+    for tool_name in ("render_clips", "reburn_subtitles"):
+        spoof_body = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": {"project_name": "demo", "transport_mode": "stdio"},
+                },
+            }
+        ).encode("utf-8")
+        code, _, body = handler.handle_post_sync(
+            {"Authorization": auth_hdr}, spoof_body, client_host="127.0.0.1"
+        )
+        assert code == 200
+        assert json.loads(body)["error"]["code"] == -32602
+
+    # Secrets inside tool error messages are redacted over HTTP
+    for idx, secret_val in enumerate(("AIzaSyFakeGoogleKey99999", "http-secret-token-xyz"), start=10):
+        err_body = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": idx,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_project",
+                    "arguments": {"project_name": secret_val},
+                },
+            }
+        ).encode("utf-8")
+        code, _, body = handler.handle_post_sync(
+            {"Authorization": auth_hdr}, err_body, client_host="127.0.0.1"
+        )
+        assert code == 200
+        body_text = body.decode("utf-8")
+        assert secret_val not in body_text
+        assert "[REDACTED" in body_text

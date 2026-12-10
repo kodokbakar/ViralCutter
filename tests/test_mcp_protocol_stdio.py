@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from viralcutter_mcp import PROTOCOL_VERSION
 from viralcutter_mcp.catalog import create_default_server
 from viralcutter_mcp.protocol import INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR
@@ -230,3 +232,71 @@ def test_stdio_subprocess_roundtrip_via_launcher(tmp_path):
     assert parsed[1]["result"]["isError"] is False
     assert parsed[1]["result"]["structuredContent"]["status"] == "ok"
     assert parsed[2]["result"]["structuredContent"]["count"] == 0
+
+
+@pytest.mark.parametrize(
+    "entrypoint_args",
+    [
+        [sys.executable, "-u", "-m", "viralcutter_mcp"],
+        [sys.executable, str(REPO_ROOT / "scripts" / "launch_mcp.py")],
+    ],
+    ids=["python_m_viralcutter_mcp", "scripts_launch_mcp"],
+)
+def test_stdio_subprocess_e2e_both_entrypoints_pure_json(tmp_path, entrypoint_args):
+    """Live Stdio E2E for both `python -m viralcutter_mcp` and `scripts/launch_mcp.py`."""
+    env = dict(os.environ)
+    env["VIRALCUTTER_OUTPUT_DIR"] = str(tmp_path)
+    env["VIRALCUTTER_PYTHON"] = sys.executable
+
+    requests_lines = [
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}},
+            }
+        ),
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        json.dumps({"jsonrpc": "2.0", "id": 3, "method": "resources/list"}),
+        json.dumps({"jsonrpc": "2.0", "id": 4, "method": "prompts/list"}),
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "get_system_info", "arguments": {}},
+            }
+        ),
+    ]
+    stdin_payload = "\n".join(requests_lines) + "\n"
+
+    proc = subprocess.run(
+        entrypoint_args,
+        input=stdin_payload,
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+        env=env,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+
+    raw_lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+    assert len(raw_lines) == 5, f"Expected 5 pure JSON-RPC lines on stdout, got: {proc.stdout!r}"
+
+    parsed = []
+    for ln in raw_lines:
+        obj = json.loads(ln)  # Fails immediately on any non-JSON stdout pollution
+        assert obj.get("jsonrpc") == "2.0"
+        parsed.append(obj)
+
+    assert [p["id"] for p in parsed] == [1, 2, 3, 4, 5]
+    assert parsed[0]["result"]["protocolVersion"] == PROTOCOL_VERSION
+    assert len(parsed[1]["result"]["tools"]) == 22
+    assert len(parsed[2]["result"]["resources"]) == 4
+    assert len(parsed[3]["result"]["prompts"]) == 3
+    assert parsed[4]["result"]["isError"] is False
+    assert parsed[4]["result"]["structuredContent"]["status"] == "ok"

@@ -371,6 +371,7 @@ def _load_main_improved_with_stubs(monkeypatch):
     """Import main_improved with lightweight stubs for heavy optional GPU/CV deps."""
     import importlib
 
+    scripts_pkg = sys.modules.get("scripts")
     script_stubs = {}
     for mod_name in (
         "scripts.download_video",
@@ -398,6 +399,9 @@ def _load_main_improved_with_stubs(monkeypatch):
         m.__name__ = mod_name
         script_stubs[mod_name] = m
         monkeypatch.setitem(sys.modules, mod_name, m)
+        if scripts_pkg is not None:
+            attr_name = mod_name.split(".", 1)[1]
+            monkeypatch.setattr(scripts_pkg, attr_name, m, raising=False)
 
     script_stubs["scripts.subtitle_fonts"].DEFAULT_FONT_ID = "montserrat_extrabold"
     script_stubs["scripts.subtitle_fonts"].resolve_font.return_value = {
@@ -415,8 +419,9 @@ def _load_main_improved_with_stubs(monkeypatch):
     monkeypatch.setitem(sys.modules, "i18n", i18n_pkg)
     monkeypatch.setitem(sys.modules, "i18n.i18n", i18n_mod)
 
-    sys.modules.pop("main_improved", None)
+    monkeypatch.delitem(sys.modules, "main_improved", raising=False)
     main_mod = importlib.import_module("main_improved")
+    monkeypatch.setitem(sys.modules, "main_improved", main_mod)
     return main_mod, script_stubs
 
 
@@ -609,19 +614,151 @@ def test_job_run_request_to_cli_args_mcp_flags(monkeypatch):
     gs_stub = types.ModuleType("scripts.gaming_split")
     gs_stub.is_vertical_video = lambda *_a, **_kw: False
     monkeypatch.setitem(sys.modules, "scripts.gaming_split", gs_stub)
+    if "scripts" in sys.modules:
+        monkeypatch.setattr(sys.modules["scripts"], "gaming_split", gs_stub, raising=False)
 
-    sys.modules.pop("webui.backend.schemas.jobs", None)
-    jobs_schema_mod = importlib.import_module("webui.backend.schemas.jobs")
+    had_jobs_mod = "webui.backend.schemas.jobs" in sys.modules
+    if had_jobs_mod:
+        monkeypatch.delitem(sys.modules, "webui.backend.schemas.jobs", raising=False)
+    pre_keys = set(sys.modules.keys())
+    try:
+        jobs_schema_mod = importlib.import_module("webui.backend.schemas.jobs")
+        if had_jobs_mod:
+            monkeypatch.setitem(sys.modules, "webui.backend.schemas.jobs", jobs_schema_mod)
 
-    req = jobs_schema_mod.JobRunRequest(
-        input_source="existing",
-        project_path="/tmp/demo",
-        transcribe_only=True,
-        use_existing_segments=True,
-        ai_backend="manual",
+        req = jobs_schema_mod.JobRunRequest(
+            input_source="existing",
+            project_path="/tmp/demo",
+            transcribe_only=True,
+            use_existing_segments=True,
+            ai_backend="manual",
+        )
+        cli = req.to_cli_args(python_exec="python3", script_path="main_improved.py")
+        assert "--transcribe-only" in cli
+        assert "--use-existing-segments" in cli
+        assert "--ai-backend" in cli
+        assert cli[cli.index("--ai-backend") + 1] == "manual"
+    finally:
+        for k in list(sys.modules.keys()):
+            if k not in pre_keys and (k == "webui" or k.startswith("webui.")):
+                sys.modules.pop(k, None)
+
+
+def test_save_viral_segments_edge_cases_and_validation(tmp_path, monkeypatch):
+    monkeypatch.setenv("VIRALCUTTER_OUTPUT_DIR", str(tmp_path))
+    proj = _make_sample_project(tmp_path, "edge_seg_proj")
+
+    # Empty segments list rejected
+    with pytest.raises(ValidationError):
+        segments.save_viral_segments("edge_seg_proj", [])
+
+    # Non-dict segment rejected
+    with pytest.raises(ValidationError):
+        segments.save_viral_segments("edge_seg_proj", ["not-a-dict"])
+
+    # Missing start or end/duration rejected
+    with pytest.raises(ValidationError):
+        segments.save_viral_segments("edge_seg_proj", [{"title": "No Start", "end_time": 10}])
+    with pytest.raises(ValidationError):
+        segments.save_viral_segments("edge_seg_proj", [{"title": "No End", "start_time": 5}])
+
+    # Invalid / reversed end <= start rejected
+    with pytest.raises(ValidationError):
+        segments.save_viral_segments("edge_seg_proj", [{"title": "Reversed", "start_time": 20, "end_time": 10}])
+    with pytest.raises(ValidationError):
+        segments.save_viral_segments("edge_seg_proj", [{"title": "ZeroLen", "start_time": 12, "end_time": 12}])
+
+    # Invalid / reversed splice pair rejected
+    with pytest.raises(ValidationError):
+        segments.save_viral_segments(
+            "edge_seg_proj",
+            [{"title": "BadSplice", "segments_to_splice": [[10, 5]]}],
+        )
+    with pytest.raises(ValidationError):
+        segments.save_viral_segments(
+            "edge_seg_proj",
+            [{"title": "ZeroSplice", "segments_to_splice": [[5, 5]]}],
+        )
+
+    # Smart-clipping with no valid ranges rejected
+    with pytest.raises(ValidationError):
+        segments.save_viral_segments(
+            "edge_seg_proj",
+            [{"title": "BadSmart", "hook": {"start_time": 10, "end_time": 5}}],
+        )
+
+    # Nested segments_to_splice with int and string timestamps coerces all values to float
+    res = segments.save_viral_segments(
+        "edge_seg_proj",
+        [
+            {
+                "title": "Nested Splice Coercion",
+                "segments_to_splice": [[0, 5], ["12s", "00:25"]],
+            }
+        ],
     )
-    cli = req.to_cli_args(python_exec="python3", script_path="main_improved.py")
-    assert "--transcribe-only" in cli
-    assert "--use-existing-segments" in cli
-    assert "--ai-backend" in cli
-    assert cli[cli.index("--ai-backend") + 1] == "manual"
+    seg = res["segments"][0]
+    assert seg["segments_to_splice"] == [[0.0, 5.0], [12.0, 25.0]]
+    for pair in seg["segments_to_splice"]:
+        assert type(pair[0]) is float
+        assert type(pair[1]) is float
+    assert type(seg["start_time"]) is float
+    assert type(seg["end_time"]) is float
+    assert type(seg["duration"]) is float
+
+    # Dual atomic files written cleanly with zero leftover .tmp.* artifacts
+    leftover_tmps = [p for p in proj.iterdir() if ".tmp." in p.name]
+    assert leftover_tmps == []
+    txt_data = json.loads((proj / "viral_segments.txt").read_text(encoding="utf-8"))
+    json_data = json.loads((proj / "viral_segments.json").read_text(encoding="utf-8"))
+    assert txt_data == json_data
+    assert type(txt_data["segments"][0]["segments_to_splice"][0][0]) is float
+
+
+def test_security_edge_cases_traversal_and_redaction(tmp_path, monkeypatch):
+    monkeypatch.setenv("VIRALCUTTER_OUTPUT_DIR", str(tmp_path))
+    _make_sample_project(tmp_path, "sec_proj")
+
+    # Project traversal, null bytes, and protected 'uploads' directory
+    for bad_proj in ("../escape", "sub/dir", "sub\\dir", "bad\x00proj", ""):
+        with pytest.raises(ValidationError):
+            sanitize_project_name(bad_proj)
+
+    with pytest.raises(SecurityError):
+        projects.get_project("uploads")
+    with pytest.raises(SecurityError):
+        projects.delete_project("uploads", confirm=True)
+
+    # Subtitle path traversal, null bytes, forbidden filenames, bad extensions
+    for bad_file in ("../input.json", "nested/a.srt", "a\\b.srt", "a\x00.srt"):
+        with pytest.raises(ValidationError):
+            subtitles.read_clip_subtitles("sec_proj", bad_file)
+    for forbidden in ("api_config.json", "credentials.json", "token_drive.json", ".env"):
+        with pytest.raises(SecurityError):
+            subtitles.read_clip_subtitles("sec_proj", forbidden)
+    with pytest.raises(ValidationError):
+        subtitles.read_clip_subtitles("sec_proj", "malware.exe")
+
+    # Input video null bytes & forbidden filenames in both stdio and http
+    with pytest.raises(ValidationError):
+        resolve_input_video_path("bad\x00.mp4", transport_mode="stdio")
+    with pytest.raises(SecurityError):
+        resolve_input_video_path(str(REPO_ROOT / "credentials.json"), transport_mode="stdio")
+    with pytest.raises(SecurityError):
+        resolve_input_video_path(str(REPO_ROOT / ".env"), transport_mode="http")
+
+    # delete_project(confirm=False) preserves project
+    with pytest.raises(ValidationError):
+        projects.delete_project("sec_proj", confirm=False)
+    assert (tmp_path / "sec_proj").is_dir()
+
+    # Log redaction covers --api-key=, --api-key, Bearer, AIza..., sk-..., VIRALCUTTER_MCP_TOKEN
+    monkeypatch.setenv("VIRALCUTTER_MCP_TOKEN", "live-mcp-tok-42")
+    raw_log = (
+        "cmd --api-key=inlineSecret99 --api-key spacedSecret88 "
+        "Authorization: Bearer live-mcp-tok-42 "
+        "AIzaSyTestGoogleKey12345 sk-test-OpenAIKey987654"
+    )
+    scrubbed = redact_sensitive_text(raw_log)
+    for secret in ("inlineSecret99", "spacedSecret88", "live-mcp-tok-42", "AIzaSyTestGoogleKey12345", "sk-test-OpenAIKey987654"):
+        assert secret not in scrubbed
