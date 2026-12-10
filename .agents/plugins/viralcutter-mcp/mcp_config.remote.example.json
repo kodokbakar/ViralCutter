@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "viralcutter-remote": {
+      "url": "https://your-tunnel-url.trycloudflare.com/mcp",
+      "headers": {
+        "Authorization": "Bearer REPLACE_WITH_VIRALCUTTER_MCP_TOKEN"
+      }
+    }
+  }
+}

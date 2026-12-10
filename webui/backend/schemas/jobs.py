@@ -115,6 +115,8 @@ class JobRunRequest(BaseModel):
     broll_sfx_volume: float = Field(default=0.35, description="Volume multiplier for B-roll sound effects (0.0 to 1.0)")
 
     # General / test overrides
+    transcribe_only: bool = Field(default=False, description="Stop cleanly after WhisperX transcription")
+    use_existing_segments: bool = Field(default=False, description="Reuse existing viral_segments.txt/json in all pipeline modes")
     skip_prompts: bool = Field(default=True, description="Always run non-interactively")
     custom_cmd: Optional[List[str]] = Field(default=None, description="Custom command override for testing")
     _temp_files: List[str] = PrivateAttr(default_factory=list)
@@ -388,6 +390,12 @@ class JobRunRequest(BaseModel):
             else:
                 cmd.append("--no-broll-sfx")
             cmd.extend(["--broll-sfx-volume", str(float(self.broll_sfx_volume or 0.35))])
+
+        if self.transcribe_only:
+            cmd.append("--transcribe-only")
+
+        if self.use_existing_segments:
+            cmd.append("--use-existing-segments")
 
         if self.skip_prompts:
             cmd.append("--skip-prompts")

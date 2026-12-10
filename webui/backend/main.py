@@ -58,6 +58,12 @@ async def health_check():
     return {"status": "ok"}
 
 
+# MCP Streamable HTTP endpoint (mounted before SPA catch-all)
+from viralcutter_mcp.transports.http import create_mcp_router
+
+app.include_router(create_mcp_router(), tags=["mcp"])
+
+
 # Serve static frontend SPA if built
 if FRONTEND_DIST_DIR.exists() and (FRONTEND_DIST_DIR / "index.html").exists():
     if (FRONTEND_DIST_DIR / "assets").exists():
