@@ -4,6 +4,16 @@ import os
 import subprocess
 import mediapipe as mp
 
+def _resize_to_vertical_canvas(crop_img, target_w=1080, target_h=1920):
+        """Resize crop_img to 1080x1920 using Lanczos4 when upscaling and Area when downscaling."""
+        interp = (
+            cv2.INTER_LANCZOS4
+            if (crop_img.shape[1] < target_w or crop_img.shape[0] < target_h)
+            else cv2.INTER_AREA
+        )
+        return cv2.resize(crop_img, (target_w, target_h), interpolation=interp)
+
+
 def crop_and_resize_single_face(frame, face):
         frame_height, frame_width = frame.shape[:2]
 
@@ -30,9 +40,7 @@ def crop_and_resize_single_face(frame, face):
 
         # Recorte e redimensionamento para 1080x1920 (9:16)
         crop_img = frame[crop_y:crop_y2, crop_x:crop_x2]
-        resized = cv2.resize(crop_img, (1080, 1920), interpolation=cv2.INTER_AREA)
-
-        return resized
+        return _resize_to_vertical_canvas(crop_img)
 
 def resize_with_padding(frame):
         frame_height, frame_width = frame.shape[:2]
@@ -135,5 +143,5 @@ def crop_center_zoom(frame):
     crop_img = frame[start_y:start_y+new_height, start_x:start_x+new_width]
     
     # Resize to final 1080x1920
-    return cv2.resize(crop_img, (1080, 1920), interpolation=cv2.INTER_AREA)
+    return _resize_to_vertical_canvas(crop_img)
 

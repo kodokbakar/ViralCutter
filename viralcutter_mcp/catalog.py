@@ -388,6 +388,7 @@ def build_registry() -> Registry:
                     "face_dead_zone": {"type": ["string", "number"]},
                     "focus_active_speaker": {"type": "boolean"},
                     "camera_transition": {"type": "string", "enum": ["smooth", "hard_cut"]},
+                    "min_cut_hold_seconds": {"type": "number", "minimum": 0},
                     "active_speaker_mar": {"type": "number", "minimum": 0, "maximum": 1},
                     "active_speaker_score_diff": {"type": "number", "minimum": 0},
                     "gaming_layout": {"type": "string", "enum": ["split_30_70", "split_40_60", "floating_pip", "blurred_bg"]},

@@ -217,6 +217,7 @@ def render_clips(
     face_dead_zone: Optional[Union[str, int, float]] = None,
     focus_active_speaker: Optional[bool] = None,
     camera_transition: Optional[str] = None,
+    min_cut_hold_seconds: Optional[float] = None,
     active_speaker_mar: Optional[float] = None,
     active_speaker_score_diff: Optional[float] = None,
     gaming_layout: str = "split_30_70",
@@ -295,6 +296,8 @@ def render_clips(
         req_kwargs["focus_active_speaker"] = bool(focus_active_speaker)
     if camera_transition is not None:
         req_kwargs["camera_transition"] = str(camera_transition)
+    if min_cut_hold_seconds is not None:
+        req_kwargs["min_cut_hold_seconds"] = float(min_cut_hold_seconds)
     if active_speaker_mar is not None:
         req_kwargs["active_speaker_mar"] = float(active_speaker_mar)
     if active_speaker_score_diff is not None:

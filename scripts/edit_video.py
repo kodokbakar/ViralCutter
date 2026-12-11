@@ -103,7 +103,7 @@ def sort_by_proximity(new_faces, old_faces, center_func):
     return new_faces
 
 
-def _apply_dead_zone(detections, last_detected_faces, center_func, dead_zone):
+def _apply_dead_zone(detections, last_detected_faces, center_func, dead_zone, horizontal_only=False):
     """Keep last_detected_faces verbatim when all face centers moved <= dead_zone."""
     if (
         not detections
@@ -117,7 +117,8 @@ def _apply_dead_zone(detections, last_detected_faces, center_func, dead_zone):
     for old_face, new_face in zip(last_detected_faces, detections):
         old_c = center_func(old_face)
         new_c = center_func(new_face)
-        if math.hypot(old_c[0] - new_c[0], old_c[1] - new_c[1]) > dead_zone:
+        dist = abs(new_c[0] - old_c[0]) if horizontal_only else math.hypot(old_c[0] - new_c[0], old_c[1] - new_c[1])
+        if dist > dead_zone:
             return detections, False
 
     return last_detected_faces, True
@@ -233,6 +234,7 @@ def _select_active_speaker_candidate(
     last_cut_frame,
     fps,
     area_key="area",
+    min_cut_hold_seconds=3.0,
 ):
     """Pick dominant active speaker with hard-cut cooldown, or hold closest face during silence/tie."""
     if not candidates:
@@ -272,7 +274,8 @@ def _select_active_speaker_candidate(
 
     if is_different_face:
         if camera_transition == "hard_cut":
-            hold_frames = int(1.0 * fps)
+            safe_hold = max(0.0, float(min_cut_hold_seconds if min_cut_hold_seconds is not None else 3.0))
+            hold_frames = int(safe_hold * fps)
             if (frame_index - last_cut_frame) < hold_frames:
                 return closest, last_cut_frame
         return best, frame_index
@@ -737,7 +740,7 @@ def calculate_mouth_ratio(landmarks):
     
     return h / w
 
-def generate_short_mediapipe(input_file, output_file, index, face_mode, project_folder, final_folder, face_detection, face_mesh, pose, detection_period=None, dead_zone=40, focus_active_speaker=False, active_speaker_mar=0.03, active_speaker_score_diff=1.5, active_speaker_decay=2.0, camera_transition="smooth", no_face_mode="padding", _preprocessed_input=None, _media_timing=None):
+def generate_short_mediapipe(input_file, output_file, index, face_mode, project_folder, final_folder, face_detection, face_mesh, pose, detection_period=None, dead_zone=40, focus_active_speaker=False, active_speaker_mar=0.03, active_speaker_score_diff=1.5, active_speaker_decay=2.0, camera_transition="smooth", no_face_mode="padding", _preprocessed_input=None, _media_timing=None, min_cut_hold_seconds=3.0):
     try:
         prep_ctx = (
             _prepared_cfr_source(input_file, index, final_folder, timing=_media_timing)
@@ -781,7 +784,8 @@ def generate_short_mediapipe(input_file, output_file, index, face_mode, project_
             transition_duration = 0 if camera_transition == "hard_cut" else int(fps)
             transition_frames = []
             faces_activity_state = []
-            last_cut_frame = -int(1.0 * fps)
+            hold_seconds = max(0.0, float(min_cut_hold_seconds if min_cut_hold_seconds is not None else 3.0))
+            last_cut_frame = -int(hold_seconds * fps)
             coordinate_log = []
 
             for frame_index in range(total_frames):
@@ -791,7 +795,13 @@ def generate_short_mediapipe(input_file, output_file, index, face_mode, project_
 
                 if frame_index >= next_detection_frame and len(transition_frames) == 0:
                     # Detect ALL faces (up to 2 in our implementation)
-                    detections = detect_face_or_body_two_faces(frame, face_detection, face_mesh, pose)
+                    detections = detect_face_or_body_two_faces(
+                        frame,
+                        face_detection,
+                        face_mesh,
+                        pose,
+                        allow_pose_fallback=(camera_transition != "hard_cut"),
+                    )
 
                     target_faces = 2 if face_mode == "2" else 1
                     current_detections = []
@@ -855,6 +865,7 @@ def generate_short_mediapipe(input_file, output_file, index, face_mode, project_
                                 last_cut_frame=last_cut_frame,
                                 fps=fps,
                                 area_key="area",
+                                min_cut_hold_seconds=hold_seconds,
                             )
                             if selected is not None:
                                 current_detections = [selected["bbox"]]
@@ -872,7 +883,11 @@ def generate_short_mediapipe(input_file, output_file, index, face_mode, project_
                                     current_detections = sort_by_proximity(current_detections, last_detected_faces, get_center_rect)
 
                         current_detections, is_stable = _apply_dead_zone(
-                            current_detections, last_detected_faces, get_center_rect, dead_zone_px
+                            current_detections,
+                            last_detected_faces,
+                            get_center_rect,
+                            dead_zone_px,
+                            horizontal_only=(camera_transition == "hard_cut" and len(current_detections) == 1),
                         )
                         if is_stable and (camera_transition == "hard_cut" or transition_duration <= 0 or len(transition_frames) == 0):
                             transition_frames = []
@@ -1073,7 +1088,7 @@ def generate_short_haar(input_file, output_file, index, project_folder, final_fo
         
         finalize_video(input_file, output_file, index, fps, project_folder, final_folder, timing_info=timing)
 
-def generate_short_insightface(input_file, output_file, index, project_folder, final_folder, face_mode="auto", detection_period=None, filter_threshold=0.35, two_face_threshold=0.60, confidence_threshold=0.30, dead_zone=40, focus_active_speaker=False, active_speaker_mar=0.03, active_speaker_score_diff=1.5, include_motion=False, active_speaker_motion_deadzone=3.0, active_speaker_motion_sensitivity=0.05, active_speaker_decay=2.0, camera_transition="smooth", no_face_mode="padding", _preprocessed_input=None, _media_timing=None):
+def generate_short_insightface(input_file, output_file, index, project_folder, final_folder, face_mode="auto", detection_period=None, filter_threshold=0.35, two_face_threshold=0.60, confidence_threshold=0.30, dead_zone=40, focus_active_speaker=False, active_speaker_mar=0.03, active_speaker_score_diff=1.5, include_motion=False, active_speaker_motion_deadzone=3.0, active_speaker_motion_sensitivity=0.05, active_speaker_decay=2.0, camera_transition="smooth", no_face_mode="padding", _preprocessed_input=None, _media_timing=None, min_cut_hold_seconds=3.0):
     """Face detection using InsightFace (SOTA)."""
     print(f"Processing (InsightFace): {input_file} | Mode: {face_mode}")
     
@@ -1111,7 +1126,8 @@ def generate_short_insightface(input_file, output_file, index, project_folder, f
         last_frame_face_positions = None
         last_success_frame = -1000
         max_frames_without_detection = int(3.0 * fps) # 3 seconds timeout
-        last_cut_frame = -int(1.0 * fps)
+        hold_seconds = max(0.0, float(min_cut_hold_seconds if min_cut_hold_seconds is not None else 3.0))
+        last_cut_frame = -int(hold_seconds * fps)
 
         transition_duration = 0 if camera_transition == "hard_cut" else 4 # Smooth transition over 4 frames (almost continuous)
         transition_frames = []
@@ -1403,6 +1419,7 @@ def generate_short_insightface(input_file, output_file, index, project_folder, f
                             last_cut_frame=last_cut_frame,
                             fps=fps,
                             area_key="effective_area",
+                            min_cut_hold_seconds=hold_seconds,
                         )
                         faces_sorted = [selected_face]
                     elif last_detected_faces is not None and len(last_detected_faces) == target_faces:
@@ -1451,7 +1468,11 @@ def generate_short_insightface(input_file, output_file, index, project_folder, f
                 if detections:
                     # --- STABILIZATION (DEAD ZONE) ---
                     detections, is_stable = _apply_dead_zone(
-                        detections, last_detected_faces, get_center_bbox, dead_zone_px
+                        detections,
+                        last_detected_faces,
+                        get_center_bbox,
+                        dead_zone_px,
+                        horizontal_only=(camera_transition == "hard_cut" and len(detections) == 1),
                     )
                     if is_stable:
                         transition_frames = []
@@ -1645,7 +1666,7 @@ def generate_short_insightface(input_file, output_file, index, project_folder, f
         return "1"
 
 
-def edit(project_folder="tmp", face_model="insightface", face_mode="auto", detection_period=None, filter_threshold=0.35, two_face_threshold=0.60, confidence_threshold=0.30, dead_zone=40, focus_active_speaker=False, active_speaker_mar=0.03, active_speaker_score_diff=1.5, include_motion=False, active_speaker_motion_deadzone=3.0, active_speaker_motion_sensitivity=0.05, active_speaker_decay=2.0, camera_transition="smooth", segments_data=None, no_face_mode="padding"):
+def edit(project_folder="tmp", face_model="insightface", face_mode="auto", detection_period=None, filter_threshold=0.35, two_face_threshold=0.60, confidence_threshold=0.30, dead_zone=40, focus_active_speaker=False, active_speaker_mar=0.03, active_speaker_score_diff=1.5, include_motion=False, active_speaker_motion_deadzone=3.0, active_speaker_motion_sensitivity=0.05, active_speaker_decay=2.0, camera_transition="smooth", segments_data=None, no_face_mode="padding", min_cut_hold_seconds=3.0):
     # Lazy init solutions only when needed to avoid AttributeError if import failed partially
     mp_face_detection = None
     mp_face_mesh = None
@@ -1750,6 +1771,7 @@ def edit(project_folder="tmp", face_model="insightface", face_mode="auto", detec
                                                          active_speaker_decay=active_speaker_decay,
                                                          camera_transition=camera_transition,
                                                          no_face_mode=no_face_mode,
+                                                         min_cut_hold_seconds=min_cut_hold_seconds,
                                                          _preprocessed_input=capture_file,
                                                          _media_timing=timing)
                         if res: detected_mode = res
@@ -1778,6 +1800,7 @@ def edit(project_folder="tmp", face_model="insightface", face_mode="auto", detec
                                 active_speaker_decay=active_speaker_decay,
                                 camera_transition=camera_transition,
                                 no_face_mode=no_face_mode,
+                                min_cut_hold_seconds=min_cut_hold_seconds,
                                 _preprocessed_input=capture_file,
                                 _media_timing=timing,
                             )

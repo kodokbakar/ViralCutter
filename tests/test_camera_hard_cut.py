@@ -80,6 +80,9 @@ def _import_edit_video():
         cv2_stub.CAP_PROP_FRAME_COUNT = 7
         cv2_stub.COLOR_BGR2GRAY = 6
         cv2_stub.COLOR_BGR2RGB = 4
+        cv2_stub.INTER_AREA = 3
+        cv2_stub.INTER_LANCZOS4 = 4
+        cv2_stub.resize = MagicMock()
         cv2_stub.VideoWriter_fourcc = lambda *a: 0
         cv2_stub.VideoCapture = MagicMock()
         cv2_stub.VideoWriter = MagicMock()
@@ -392,6 +395,7 @@ class TestCameraHardCut(unittest.TestCase):
                     active_speaker_score_diff=1.5,
                     active_speaker_decay=2.0,
                     camera_transition="hard_cut",
+                    min_cut_hold_seconds=1.0,
                     _preprocessed_input="cfr.mp4",
                     _media_timing=timing,
                 )
@@ -463,6 +467,7 @@ class TestCameraHardCut(unittest.TestCase):
                     active_speaker_score_diff=1.5,
                     active_speaker_decay=2.0,
                     camera_transition="hard_cut",
+                    min_cut_hold_seconds=1.0,
                     _preprocessed_input="cfr.mp4",
                     _media_timing=timing,
                 )
@@ -1061,3 +1066,286 @@ class TestCameraHardCut(unittest.TestCase):
             # Frames 10..11: Right is dominant speaker -> single-face crop focused on Right
             for idx in range(10, 12):
                 self.assertEqual(crop_events[idx], ("single", right_face), f"Frame {idx} should focus Right")
+
+    def test_min_cut_hold_seconds_3s_enforced_in_hard_cut_and_cli_mcp(self):
+        # a) min_cut_hold_seconds=3.0 holds speaker switch for full 3.0s (30 frames at 10fps)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir)
+            final_dir = proj / "final"
+            final_dir.mkdir()
+            in_file = str(proj / "orig.mp4")
+            out_file = str(final_dir / "temp_video_no_audio_0.mp4")
+            timing = {"v_start": 0.0, "a_start": 0.0, "has_audio": False, "r_fps": 10.0, "avg_fps": 10.0}
+            total_frames = 32
+            frames = [_make_frame_obj() for _ in range(total_frames)]
+            cap = _make_cap(fps=10.0, frames=frames)
+
+            left_face = (100, 200, 100, 100)
+            right_face = (800, 200, 120, 120)
+            detect_seq = [[left_face, right_face] for _ in range(total_frames)]
+            mesh_seq = [
+                types.SimpleNamespace(
+                    multi_face_landmarks=[
+                        _make_mediapipe_face_landmarks(150, 250, 0.12 if idx <= 1 else 0.0),
+                        _make_mediapipe_face_landmarks(860, 260, 0.0 if idx <= 1 else 0.12),
+                    ]
+                )
+                for idx in range(total_frames)
+            ]
+            face_mesh = MagicMock()
+            face_mesh.process.side_effect = mesh_seq
+            seen = []
+
+            with patch.object(edit_video.cv2, "VideoCapture", return_value=cap), \
+                 patch.object(edit_video.cv2, "VideoWriter", MagicMock()), \
+                 patch.object(edit_video.cv2, "cvtColor", side_effect=lambda f, _c: f), \
+                 patch.object(edit_video, "detect_face_or_body_two_faces", side_effect=detect_seq), \
+                 patch.object(edit_video, "crop_and_resize_single_face", side_effect=lambda _f, b: seen.append(tuple(b)) or object()), \
+                 patch.object(edit_video, "finalize_video"):
+                edit_video.generate_short_mediapipe(
+                    in_file, out_file, 0, "1", str(proj), str(final_dir),
+                    MagicMock(), face_mesh, MagicMock(),
+                    detection_period=0.1,
+                    dead_zone=40,
+                    focus_active_speaker=True,
+                    active_speaker_mar=0.03,
+                    active_speaker_score_diff=1.5,
+                    active_speaker_decay=2.0,
+                    camera_transition="hard_cut",
+                    _preprocessed_input="cfr.mp4",
+                    _media_timing=timing,
+                )
+
+            # Frame 0 locks Left; frames 1..29 (< 30 frames = 3.0s) stay on Left; frame 30 cuts to Right
+            for idx in range(30):
+                self.assertEqual(seen[idx], left_face, f"Frame {idx} must stay held on Left during 3.0s hold")
+            self.assertEqual(seen[30], right_face)
+            self.assertEqual(seen[31], right_face)
+
+        # e) JobRunRequest.to_cli_args emits --min-cut-hold and MCP render_clips accepts min_cut_hold_seconds
+        added_stubs = {}
+        try:
+            import pydantic  # noqa: F401
+        except ImportError:
+            pydantic_stub = types.ModuleType("pydantic")
+
+            class _BaseModel:
+                def __init__(self, **kwargs):
+                    for cls in reversed(type(self).__mro__):
+                        for k, v in cls.__dict__.items():
+                            if k.startswith("_") or callable(v) or isinstance(v, property):
+                                continue
+                            setattr(self, k, v.make() if hasattr(v, "make") else v)
+                        for k in getattr(cls, "__annotations__", {}):
+                            if not hasattr(self, k) and k in cls.__dict__:
+                                setattr(self, k, cls.__dict__[k])
+                            elif k == "_temp_files":
+                                setattr(self, k, [])
+                    for k, v in kwargs.items():
+                        setattr(self, k, v)
+
+            class _FieldDefault:
+                def __init__(self, default=None, default_factory=None):
+                    self.default = default
+                    self.default_factory = default_factory
+
+                def make(self):
+                    return self.default_factory() if self.default_factory else self.default
+
+            pydantic_stub.BaseModel = _BaseModel
+            pydantic_stub.Field = lambda default=None, **kw: _FieldDefault(default=default)
+            pydantic_stub.PrivateAttr = lambda default_factory=list, **kw: _FieldDefault(default_factory=default_factory)
+            added_stubs["pydantic"] = pydantic_stub
+
+        try:
+            import fastapi  # noqa: F401
+        except ImportError:
+            fastapi_stub = types.ModuleType("fastapi")
+            fastapi_stub.HTTPException = Exception
+            fastapi_stub.status = types.SimpleNamespace(HTTP_400_BAD_REQUEST=400, HTTP_403_FORBIDDEN=403, HTTP_404_NOT_FOUND=404)
+            added_stubs["fastapi"] = fastapi_stub
+
+        gs_stub = types.ModuleType("scripts.gaming_split")
+        gs_stub.is_vertical_video = lambda *_a, **_kw: False
+        added_stubs["scripts.gaming_split"] = gs_stub
+
+        with patch.dict(sys.modules, added_stubs):
+            if "scripts" in sys.modules:
+                setattr(sys.modules["scripts"], "gaming_split", gs_stub)
+            pre_keys = set(sys.modules.keys())
+            try:
+                sys.modules.pop("webui.backend.schemas.jobs", None)
+                jobs_schema_mod = importlib.import_module("webui.backend.schemas.jobs")
+                req = jobs_schema_mod.JobRunRequest(
+                    input_source="existing",
+                    project_path="/tmp/demo",
+                    camera_transition="hard_cut",
+                    min_cut_hold_seconds=4.5,
+                )
+                cli = req.to_cli_args(python_exec="python3", script_path="main_improved.py")
+                self.assertIn("--min-cut-hold", cli)
+                self.assertEqual(cli[cli.index("--min-cut-hold") + 1], "4.5")
+            finally:
+                for k in list(sys.modules.keys()):
+                    if k not in pre_keys and (k == "webui" or k.startswith("webui.")):
+                        sys.modules.pop(k, None)
+
+        from viralcutter_mcp.catalog import build_registry
+        from viralcutter_mcp.services import jobs, segments
+
+        reg = build_registry()
+        props = reg.tools["render_clips"].input_schema["properties"]
+        self.assertEqual(props["min_cut_hold_seconds"], {"type": "number", "minimum": 0})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            proj = tmp_path / "mcp_hold_proj"
+            proj.mkdir(parents=True, exist_ok=True)
+            (proj / "input.mp4").write_bytes(b"fake")
+            (proj / "input.json").write_text(json.dumps({"language": "en", "segments": []}), encoding="utf-8")
+            started_requests = []
+
+            class _FakeJob:
+                def to_status_response(self):
+                    m = MagicMock()
+                    m.model_dump.return_value = {"job_id": "job_hold", "status": "queued"}
+                    return m
+
+            class _FakeRequest:
+                def __init__(self, **kwargs):
+                    started_requests.append(kwargs)
+
+            fake_jm = MagicMock()
+            fake_jm.start_job.return_value = _FakeJob()
+            fake_jm_mod = types.ModuleType("webui.backend.core.job_manager")
+            fake_jm_mod.job_manager = fake_jm
+            fake_req_mod = types.ModuleType("webui.backend.schemas.jobs")
+            fake_req_mod.JobRunRequest = _FakeRequest
+
+            with patch.dict(os.environ, {"VIRALCUTTER_OUTPUT_DIR": str(tmp_path)}), \
+                 patch.dict(sys.modules, {
+                     "webui.backend.core.job_manager": fake_jm_mod,
+                     "webui.backend.schemas.jobs": fake_req_mod,
+                 }):
+                segments.save_viral_segments("mcp_hold_proj", [{"title": "Clip 1", "start_time": 0, "end_time": 10}])
+                jobs.render_clips(project_name="mcp_hold_proj", min_cut_hold_seconds=5.0)
+                self.assertEqual(started_requests[-1]["min_cut_hold_seconds"], 5.0)
+                jobs.render_clips(project_name="mcp_hold_proj")
+                self.assertNotIn("min_cut_hold_seconds", started_requests[-1])
+
+    def test_horizontal_only_dead_zone_ignores_vertical_dy_in_hard_cut(self):
+        prev = [(100, 100, 80, 80)]
+        # dx=20 <= 100, dy=400 > 100
+        moved_vertical = [(120, 500, 80, 80)]
+
+        out_horiz, stable_horiz = edit_video._apply_dead_zone(
+            moved_vertical, prev, edit_video.get_center_rect, 100.0, horizontal_only=True
+        )
+        self.assertTrue(stable_horiz)
+        self.assertEqual(out_horiz, prev)
+
+        out_2d, stable_2d = edit_video._apply_dead_zone(
+            moved_vertical, prev, edit_video.get_center_rect, 100.0, horizontal_only=False
+        )
+        self.assertFalse(stable_2d)
+        self.assertEqual(out_2d, moved_vertical)
+
+        # End-to-end single-face hard_cut in generate_short_mediapipe holds bbox across dy=400, dx=20
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir)
+            final_dir = proj / "final"
+            final_dir.mkdir()
+            in_file = str(proj / "orig.mp4")
+            out_file = str(final_dir / "temp_video_no_audio_0.mp4")
+            timing = {"v_start": 0.0, "a_start": 0.0, "has_audio": False, "r_fps": 10.0, "avg_fps": 10.0}
+            cap = _make_cap(fps=10.0, frames=[_make_frame_obj() for _ in range(3)])
+            detect_seq = [
+                [(100, 100, 80, 80)],
+                [(120, 500, 80, 80)],  # dx=20 <= 100, dy=400 -> held in hard_cut!
+                [(250, 500, 80, 80)],  # dx=150 > 100 -> cuts!
+            ]
+            seen = []
+            with patch.object(edit_video.cv2, "VideoCapture", return_value=cap), \
+                 patch.object(edit_video.cv2, "VideoWriter", MagicMock()), \
+                 patch.object(edit_video, "detect_face_or_body_two_faces", side_effect=detect_seq), \
+                 patch.object(edit_video, "crop_and_resize_single_face", side_effect=lambda _f, b: seen.append(tuple(b)) or object()), \
+                 patch.object(edit_video, "finalize_video"):
+                edit_video.generate_short_mediapipe(
+                    in_file, out_file, 0, "1", str(proj), str(final_dir),
+                    MagicMock(), MagicMock(), MagicMock(),
+                    detection_period=0.1,
+                    dead_zone=100,
+                    camera_transition="hard_cut",
+                    _preprocessed_input="cfr.mp4",
+                    _media_timing=timing,
+                )
+            self.assertEqual(seen, [(100, 100, 80, 80), (100, 100, 80, 80), (250, 500, 80, 80)])
+
+    def test_two_face_pose_fallback_disabled_in_hard_cut(self):
+        from scripts import two_face
+
+        frame = _make_frame_obj(1920, 1080)
+        face_detection = MagicMock()
+        face_detection.process.return_value = types.SimpleNamespace(detections=None)
+        face_mesh = MagicMock()
+        face_mesh.process.return_value = types.SimpleNamespace(multi_face_landmarks=None)
+        pose = MagicMock()
+        pose.process.return_value = types.SimpleNamespace(
+            pose_landmarks=types.SimpleNamespace(
+                landmark=[types.SimpleNamespace(x=0.2, y=0.2), types.SimpleNamespace(x=0.4, y=0.8)]
+            )
+        )
+
+        with patch.object(two_face.cv2, "COLOR_BGR2RGB", getattr(two_face.cv2, "COLOR_BGR2RGB", 4), create=True), \
+             patch.object(two_face.cv2, "cvtColor", side_effect=lambda f, _c: f, create=True):
+            res_disabled = two_face.detect_face_or_body_two_faces(
+                frame, face_detection, face_mesh, pose, allow_pose_fallback=False
+            )
+            self.assertIsNone(res_disabled)
+            pose.process.assert_not_called()
+
+            res_enabled = two_face.detect_face_or_body_two_faces(
+                frame, face_detection, face_mesh, pose, allow_pose_fallback=True
+            )
+            self.assertIsNotNone(res_enabled)
+            self.assertEqual(len(res_enabled), 1)
+            pose.process.assert_called_once()
+
+    def test_one_face_uses_lanczos4_for_upscale_and_area_for_downscale(self):
+        from scripts import one_face
+
+        lanczos = getattr(one_face.cv2, "INTER_LANCZOS4", 4)
+        area = getattr(one_face.cv2, "INTER_AREA", 3)
+
+        # Upscale: 1920x1080 source -> 9:16 crop is 607x1080 (< 1080x1920) -> INTER_LANCZOS4
+        small_src = MagicMock()
+        small_src.shape = (1080, 1920, 3)
+        small_crop = MagicMock()
+        small_crop.shape = (1080, 607, 3)
+        small_src.__getitem__.return_value = small_crop
+
+        with patch.object(one_face.cv2, "INTER_LANCZOS4", lanczos, create=True), \
+             patch.object(one_face.cv2, "INTER_AREA", area, create=True), \
+             patch.object(one_face.cv2, "resize", return_value=object(), create=True) as mock_resize:
+            one_face.crop_and_resize_single_face(small_src, (500, 200, 100, 100))
+            self.assertEqual(mock_resize.call_args.kwargs["interpolation"], lanczos)
+
+            # Downscale: 4K 3840x2160 -> crop 1215x2160 -> INTER_AREA
+            large_src = MagicMock()
+            large_src.shape = (2160, 3840, 3)
+            large_crop = MagicMock()
+            large_crop.shape = (2160, 1215, 3)
+            large_src.__getitem__.return_value = large_crop
+
+            one_face.crop_and_resize_single_face(large_src, (500, 200, 100, 100))
+            self.assertEqual(mock_resize.call_args.kwargs["interpolation"], area)
+
+            # Exact 1080x1920 crop is not upscaling -> INTER_AREA
+            exact_src = MagicMock()
+            exact_src.shape = (1920, 1080, 3)
+            exact_crop = MagicMock()
+            exact_crop.shape = (1920, 1080, 3)
+            exact_src.__getitem__.return_value = exact_crop
+
+            one_face.crop_and_resize_single_face(exact_src, (200, 200, 100, 100))
+            self.assertEqual(mock_resize.call_args.kwargs["interpolation"], area)
