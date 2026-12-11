@@ -781,7 +781,7 @@ def test_resolve_project_dir_youtube_titles_and_boundaries(tmp_path, monkeypatch
     assert projects.get_project(yt_title)["name"] == yt_title
     assert "Rahasia" in transcript.read_transcript(yt_title, format="tagged")["text"]
 
-    for bad_name in ("../evil", "a/b", "a\\b", "", "   ", ".", ".."):
+    for bad_name in ("../evil", "a/b", "a\\b", "", "   ", ".", "..", 123, "proj\x00evil"):
         with pytest.raises(ValidationError):
             resolve_project_dir(bad_name)
 
@@ -789,23 +789,40 @@ def test_resolve_project_dir_youtube_titles_and_boundaries(tmp_path, monkeypatch
         with pytest.raises(SecurityError):
             resolve_project_dir(protected_name)
 
+    # must_exist=False falls back to sanitize_project_name when raw directory does not exist
+    new_dir = resolve_project_dir("New YouTube Title!", must_exist=False)
+    assert new_dir == (virals_dir / sanitize_project_name("New YouTube Title!")).resolve()
+
+    # rename_project works on a YouTube-titled directory
+    renamed = projects.rename_project(yt_title, "KEJAR_SETORAN_RENAMED")
+    assert renamed["new_name"] == "KEJAR_SETORAN_RENAMED"
+    assert (virals_dir / "KEJAR_SETORAN_RENAMED").is_dir()
+
     outside_dir = tmp_path / "outside_secret"
     outside_dir.mkdir()
     escape_link = virals_dir / "escape_link"
+    uploads_link = virals_dir / "uploads_link"
+    uploads_dir = virals_dir / "uploads"
     try:
         escape_link.symlink_to(outside_dir, target_is_directory=True)
+        uploads_link.symlink_to(uploads_dir, target_is_directory=True)
     except OSError:
         orig_resolve = Path.resolve
 
         def _mock_resolve(self, strict=False):
-            if self.name == "escape_link" and self.parent == orig_resolve(virals_dir):
-                return orig_resolve(outside_dir)
+            if self.parent == orig_resolve(virals_dir):
+                if self.name == "escape_link":
+                    return orig_resolve(outside_dir)
+                if self.name == "uploads_link":
+                    return orig_resolve(uploads_dir)
             return orig_resolve(self, strict=strict)
 
         monkeypatch.setattr(Path, "resolve", _mock_resolve)
 
     with pytest.raises(SecurityError):
         resolve_project_dir("escape_link")
+    with pytest.raises(SecurityError):
+        resolve_project_dir("uploads_link")
 
 
 def test_prepare_video_default_model_is_medium(tmp_path, monkeypatch):
@@ -847,12 +864,14 @@ def test_prepare_video_default_model_is_medium(tmp_path, monkeypatch):
 def test_windows_installer_and_requirements_pins():
     req_text = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
     assert "setuptools<81" in req_text
-    assert "ctranslate2==4.6.0" in req_text
-    assert "av>=11.0.0,<13" in req_text
+    assert "ctranslate2==4.4.0" in req_text
+    assert "av==11.0.0" in req_text
 
     for bat_name in ("install_dependencies.bat", "install_dependencies_advanced_LocalLLM.bat"):
         bat_text = (REPO_ROOT / bat_name).read_text(encoding="utf-8")
-        assert "onnxruntime-gpu==1.20.1" not in bat_text
-        assert "onnxruntime==1.20.1" not in bat_text
+        assert "==1.20.1" not in bat_text
         assert "onnxruntime-gpu" in bat_text
         assert "onnxruntime" in bat_text
+        assert "--override" in bat_text
+        assert "ctranslate2==4.6.0" in bat_text
+        assert "av>=11.0.0,<13" in bat_text

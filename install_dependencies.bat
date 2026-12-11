@@ -39,7 +39,9 @@ echo (IAs em Nuvem / Sem Modelos Locais)
 echo ==========================================
 :: Ativa o venv temporariamente para o install (uv gerencia isso automaticamente se detectar o venv, mas vamos garantir)
 :: Se o uv venv criou a pasta .venv, o uv pip install vai usar ela por padrao se estiver na raiz.
-uv pip install -r requirements.txt
+powershell -NoProfile -Command "Set-Content -Encoding Ascii -Path (Join-Path $env:TEMP 'viralcutter_uv_overrides.txt') -Value @('av>=11.0.0,<13','ctranslate2==4.6.0')"
+uv pip install --only-binary av --override "%TEMP%\viralcutter_uv_overrides.txt" -r requirements.txt
+del /f /q "%TEMP%\viralcutter_uv_overrides.txt" 2>nul
 
 echo.
 echo ==========================================

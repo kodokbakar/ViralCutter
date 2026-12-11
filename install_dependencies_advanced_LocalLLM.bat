@@ -41,7 +41,9 @@ echo ==========================================
 echo Instalando TODAS as dependencias (INCLUINDO MODELOS LOCAIS LLM)
 echo Atenção: Processo mais demorado. Requer C++ Build Tools.
 echo ==========================================
-uv pip install -r requirements.txt
+powershell -NoProfile -Command "Set-Content -Encoding Ascii -Path (Join-Path $env:TEMP 'viralcutter_uv_overrides.txt') -Value @('av>=11.0.0,<13','ctranslate2==4.6.0')"
+uv pip install --only-binary av --override "%TEMP%\viralcutter_uv_overrides.txt" -r requirements.txt
+del /f /q "%TEMP%\viralcutter_uv_overrides.txt" 2>nul
 
 echo.
 echo ==========================================
