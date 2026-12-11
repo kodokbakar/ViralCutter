@@ -532,6 +532,165 @@ class TestEditVideoSync(unittest.TestCase):
                 in_file, out_file, 0, 25.0, str(proj), str(final_dir), timing_info=timing
             )
 
+    def test_resolve_detection_interval_frames(self):
+        period_dict = {"1": 0.17, "2": 1.0}
+        self.assertEqual(edit_video._resolve_detection_interval_frames(period_dict, 30.0, target_faces=1), 5)
+        self.assertEqual(edit_video._resolve_detection_interval_frames(period_dict, 30.0, target_faces=2), 30)
+        # Missing "2" falls back to "1"
+        self.assertEqual(edit_video._resolve_detection_interval_frames({"1": 0.17}, 30.0, target_faces=2), 5)
+        # Empty dict falls back to default_seconds or 0.2s
+        self.assertEqual(
+            edit_video._resolve_detection_interval_frames({}, 30.0, target_faces=2, default_seconds=1.0),
+            30,
+        )
+        self.assertEqual(edit_video._resolve_detection_interval_frames({}, 30.0, target_faces=2), 6)
+        # Float / int / clamping
+        self.assertEqual(edit_video._resolve_detection_interval_frames(0.5, 30.0), 15)
+        self.assertEqual(edit_video._resolve_detection_interval_frames(0.01, 30.0), 1)
+        self.assertEqual(edit_video._resolve_detection_interval_frames(2, 30.0), 60)
+        # None uses default_seconds when provided, else default_frames
+        self.assertEqual(
+            edit_video._resolve_detection_interval_frames(None, 30.0, default_seconds=2.0),
+            60,
+        )
+        self.assertEqual(
+            edit_video._resolve_detection_interval_frames(None, 30.0, default_seconds=None, default_frames=5),
+            5,
+        )
+        # Invalid dict values fall back safely without raising
+        self.assertEqual(edit_video._resolve_detection_interval_frames({"1": "bad"}, 30.0), 6)
+        self.assertEqual(
+            edit_video._resolve_detection_interval_frames({"1": 0.17, "2": "bad"}, 30.0, target_faces=2),
+            5,
+        )
+        self.assertEqual(edit_video._resolve_detection_interval_frames({"1": float("nan")}, 30.0), 6)
+        self.assertEqual(edit_video._resolve_detection_interval_frames({"1": float("inf")}, 30.0), 6)
+        self.assertEqual(
+            edit_video._resolve_detection_interval_frames({"1": -2.0}, 30.0, default_seconds=2.0),
+            60,
+        )
+        # Invalid scalar values fall back to default_frames / default_seconds
+        for bad_scalar in ("bad", float("nan"), float("inf"), -1.0, True):
+            self.assertEqual(edit_video._resolve_detection_interval_frames(bad_scalar, 30.0), 5)
+            self.assertEqual(
+                edit_video._resolve_detection_interval_frames(bad_scalar, 30.0, default_seconds=2.0),
+                60,
+            )
+        # Invalid fps falls back to 30.0
+        for bad_fps in (0, -10, float("nan"), "bad"):
+            self.assertEqual(edit_video._resolve_detection_interval_frames(0.5, bad_fps), 15)
+
+    def test_generate_short_mediapipe_dict_detection_period_and_no_face_padding(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir)
+            final_dir = proj / "final"
+            final_dir.mkdir()
+            in_file = str(proj / "orig.mp4")
+            out_file = str(final_dir / "temp_video_no_audio_0.mp4")
+            timing = {"v_start": 0.0, "a_start": 0.0, "has_audio": True, "r_fps": 10.0, "avg_fps": 10.0}
+            frames = [object() for _ in range(5)]
+            cap = _make_cap(fps=10.0, frames=frames)
+            writer = MagicMock()
+
+            # Frame 0: no face -> resize_with_padding + coordinate_log.append (no NameError)
+            # Frame 1 (step=1 from 0.17*10): 1 face -> crop_and_resize_single_face
+            # Frame 2 (step=1 from 0.17*10): 2 faces -> crop_and_resize_two_faces, next step=10
+            # Frames 3, 4: held at 2 faces without re-detecting
+            detect_seq = [
+                [],
+                [(100, 100, 80, 80)],
+                [(50, 50, 80, 80), (400, 50, 80, 80)],
+            ]
+
+            with patch.object(edit_video.cv2, "VideoCapture", return_value=cap), \
+                 patch.object(edit_video.cv2, "VideoWriter", return_value=writer), \
+                 patch.object(edit_video, "detect_face_or_body_two_faces", side_effect=detect_seq) as mock_det, \
+                 patch.object(edit_video, "crop_and_resize_single_face", return_value=object()) as mock_one, \
+                 patch.object(edit_video, "crop_and_resize_two_faces", return_value=object()) as mock_two, \
+                 patch.object(edit_video, "resize_with_padding", return_value=object()) as mock_pad, \
+                 patch.object(edit_video, "finalize_video") as mock_fin:
+                edit_video.generate_short_mediapipe(
+                    in_file, out_file, 0, "auto", str(proj), str(final_dir),
+                    MagicMock(), MagicMock(), MagicMock(),
+                    detection_period={"1": 0.17, "2": 1.0},
+                    no_face_mode="padding",
+                    _preprocessed_input="cfr.mp4",
+                    _media_timing=timing,
+                )
+
+            self.assertEqual(mock_det.call_count, 3)
+            self.assertEqual(mock_pad.call_count, 1)
+            self.assertEqual(mock_one.call_count, 1)
+            self.assertEqual(mock_two.call_count, 3)
+            self.assertEqual(writer.write.call_count, 5)
+            mock_fin.assert_called_once_with(
+                in_file, out_file, 0, 10.0, str(proj), str(final_dir), timing_info=timing
+            )
+
+            # Also verify no-face fallback after max_frames_without_detection expires
+            timing_1fps = {"v_start": 0.0, "a_start": 0.0, "has_audio": True, "r_fps": 1.0, "avg_fps": 1.0}
+            cap_exp = _make_cap(fps=1.0, frames=[object() for _ in range(5)])
+            writer_exp = MagicMock()
+            detect_exp = [
+                [(10, 10, 50, 50)],
+                [],
+                [],
+                [],
+                [],
+            ]
+            with patch.object(edit_video.cv2, "VideoCapture", return_value=cap_exp), \
+                 patch.object(edit_video.cv2, "VideoWriter", return_value=writer_exp), \
+                 patch.object(edit_video, "detect_face_or_body_two_faces", side_effect=detect_exp), \
+                 patch.object(edit_video, "crop_and_resize_single_face", return_value=object()) as mock_one_exp, \
+                 patch.object(edit_video, "resize_with_padding", return_value=object()) as mock_pad_exp, \
+                 patch.object(edit_video, "finalize_video"):
+                edit_video.generate_short_mediapipe(
+                    in_file, out_file, 0, "auto", str(proj), str(final_dir),
+                    MagicMock(), MagicMock(), MagicMock(),
+                    detection_period={"1": 0.17, "2": 1.0},
+                    no_face_mode="padding",
+                    _preprocessed_input="cfr.mp4",
+                    _media_timing=timing_1fps,
+                )
+
+            self.assertEqual(mock_one_exp.call_count, 4)
+            self.assertEqual(mock_pad_exp.call_count, 1)
+
+    def test_generate_short_haar_dict_detection_period(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir)
+            final_dir = proj / "final"
+            final_dir.mkdir()
+            in_file = str(proj / "orig.mp4")
+            out_file = str(final_dir / "temp_video_no_audio_0.mp4")
+            timing = {"v_start": 0.0, "a_start": 0.0, "has_audio": True, "r_fps": 30.0, "avg_fps": 30.0}
+
+            good_cascade = MagicMock()
+            good_cascade.empty.return_value = False
+            good_cascade.detectMultiScale.return_value = [(10, 20, 100, 100)]
+            cap = _make_cap(fps=30.0, frames=[object(), object()])
+            writer = MagicMock()
+
+            with patch.object(edit_video.cv2, "CascadeClassifier", return_value=good_cascade), \
+                 patch.object(edit_video.cv2, "cvtColor", return_value=object()), \
+                 patch.object(edit_video.cv2, "VideoCapture", return_value=cap), \
+                 patch.object(edit_video.cv2, "VideoWriter", return_value=writer), \
+                 patch.object(edit_video, "crop_and_resize_single_face", return_value=object()) as mock_one, \
+                 patch.object(edit_video, "finalize_video") as mock_fin:
+                edit_video.generate_short_haar(
+                    in_file, out_file, 0, str(proj), str(final_dir),
+                    detection_period={"1": 0.17, "2": 1.0},
+                    _preprocessed_input="cfr.mp4",
+                    _media_timing=timing,
+                )
+
+            self.assertEqual(good_cascade.detectMultiScale.call_count, 1)
+            self.assertEqual(mock_one.call_count, 2)
+            self.assertEqual(writer.write.call_count, 2)
+            mock_fin.assert_called_once_with(
+                in_file, out_file, 0, 30.0, str(proj), str(final_dir), timing_info=timing
+            )
+
     def test_generate_short_insightface_shifts_timeline_by_v_offset(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             proj = Path(tmpdir)
