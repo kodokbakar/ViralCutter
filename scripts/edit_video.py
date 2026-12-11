@@ -275,18 +275,36 @@ def _resolve_detection_interval_frames(
     default_frames: int = 5,
 ) -> int:
     """Resolve scalar or per-face-count dict detection_period (seconds) into frames."""
+    def _valid_non_neg_float(raw) -> Optional[float]:
+        if isinstance(raw, bool):
+            return None
+        parsed = _parse_optional_float(raw)
+        return parsed if parsed is not None and parsed >= 0.0 else None
+
+    parsed_fps = None if isinstance(fps, bool) else _parse_optional_float(fps)
+    safe_fps = parsed_fps if parsed_fps is not None and parsed_fps > 0.0 else 30.0
+
+    parsed_default = _valid_non_neg_float(default_seconds)
+    fallback_frames = (
+        max(1, int(parsed_default * safe_fps))
+        if parsed_default is not None
+        else max(1, int(default_frames))
+    )
+
     if detection_period is None:
-        if default_seconds is not None:
-            return max(1, int(default_seconds * fps))
-        return max(1, int(default_frames))
+        return fallback_frames
+
     if isinstance(detection_period, dict):
-        val = detection_period.get(str(target_faces))
-        if val is None:
-            val = detection_period.get("1")
-        if val is None:
-            val = default_seconds if default_seconds is not None else 0.2
-        return max(1, int(float(val) * fps))
-    return max(1, int(float(detection_period) * fps))
+        for key in (str(target_faces), "1"):
+            val = _valid_non_neg_float(detection_period.get(key))
+            if val is not None:
+                return max(1, int(val * safe_fps))
+        return fallback_frames if parsed_default is not None else max(1, int(0.2 * safe_fps))
+
+    val = _valid_non_neg_float(detection_period)
+    if val is None:
+        return fallback_frames
+    return max(1, int(val * safe_fps))
 
 
 def _compute_av_offsets(timing: Optional[dict]) -> tuple:

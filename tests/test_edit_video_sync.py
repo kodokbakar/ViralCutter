@@ -557,6 +557,28 @@ class TestEditVideoSync(unittest.TestCase):
             edit_video._resolve_detection_interval_frames(None, 30.0, default_seconds=None, default_frames=5),
             5,
         )
+        # Invalid dict values fall back safely without raising
+        self.assertEqual(edit_video._resolve_detection_interval_frames({"1": "bad"}, 30.0), 6)
+        self.assertEqual(
+            edit_video._resolve_detection_interval_frames({"1": 0.17, "2": "bad"}, 30.0, target_faces=2),
+            5,
+        )
+        self.assertEqual(edit_video._resolve_detection_interval_frames({"1": float("nan")}, 30.0), 6)
+        self.assertEqual(edit_video._resolve_detection_interval_frames({"1": float("inf")}, 30.0), 6)
+        self.assertEqual(
+            edit_video._resolve_detection_interval_frames({"1": -2.0}, 30.0, default_seconds=2.0),
+            60,
+        )
+        # Invalid scalar values fall back to default_frames / default_seconds
+        for bad_scalar in ("bad", float("nan"), float("inf"), -1.0, True):
+            self.assertEqual(edit_video._resolve_detection_interval_frames(bad_scalar, 30.0), 5)
+            self.assertEqual(
+                edit_video._resolve_detection_interval_frames(bad_scalar, 30.0, default_seconds=2.0),
+                60,
+            )
+        # Invalid fps falls back to 30.0
+        for bad_fps in (0, -10, float("nan"), "bad"):
+            self.assertEqual(edit_video._resolve_detection_interval_frames(0.5, bad_fps), 15)
 
     def test_generate_short_mediapipe_dict_detection_period_and_no_face_padding(self):
         with tempfile.TemporaryDirectory() as tmpdir:
