@@ -279,6 +279,29 @@ def _select_active_speaker_candidate(
 
     return best, last_cut_frame
 
+
+def _decide_active_speaker_target_faces(
+    candidates,
+    active_speaker_score_diff: float,
+    area_key: str = "area",
+) -> Optional[int]:
+    """Return 1 (dominant speaker), 2 (dual active speakers), or None (fallback)."""
+    if not candidates or len(candidates) < 2:
+        return 1
+
+    by_activity = sorted(
+        candidates,
+        key=lambda c: (c.get("activity_score", 0.0), c.get(area_key, 0.0)),
+        reverse=True,
+    )
+    score1 = float(by_activity[0].get("activity_score", 0.0))
+    score2 = float(by_activity[1].get("activity_score", 0.0))
+    if score1 > 0.0 and (score1 - score2) > active_speaker_score_diff:
+        return 1
+    if score1 > 4.0 and score2 > 4.0:
+        return 2
+    return None
+
 def _parse_optional_float(val) -> Optional[float]:
     if val is None:
         return None
@@ -766,24 +789,15 @@ def generate_short_mediapipe(input_file, output_file, index, face_mode, project_
                 if not ret or frame is None:
                     break
 
-                if frame_index >= next_detection_frame:
+                if frame_index >= next_detection_frame and len(transition_frames) == 0:
                     # Detect ALL faces (up to 2 in our implementation)
                     detections = detect_face_or_body_two_faces(frame, face_detection, face_mesh, pose)
-                    
-                    # Dynamic Logic
-                    target_faces = 1
-                    if face_mode == "2":
-                        target_faces = 2
-                    elif face_mode == "auto":
-                        if detections and len(detections) >= 2:
-                            target_faces = 2
-                        else:
-                            target_faces = 1
-                    
-                    # Filter detections based on target
+
+                    target_faces = 2 if face_mode == "2" else 1
                     current_detections = []
                     is_stable = False
                     if detections:
+                        candidates = None
                         if focus_active_speaker:
                             multi_face_landmarks = None
                             if face_mesh is not None:
@@ -813,51 +827,54 @@ def generate_short_mediapipe(input_file, output_file, index, face_mode, project_
                                 active_speaker_mar,
                                 active_speaker_decay,
                             )
-                            if target_faces == 1:
-                                selected, last_cut_frame = _select_active_speaker_candidate(
-                                    candidates,
-                                    last_detected_faces,
-                                    get_center_rect,
-                                    active_speaker_score_diff=active_speaker_score_diff,
-                                    dead_zone=dead_zone_px,
-                                    camera_transition=camera_transition,
-                                    frame_index=frame_index,
-                                    last_cut_frame=last_cut_frame,
-                                    fps=fps,
-                                    area_key="area",
+
+                        if face_mode == "auto":
+                            if len(detections) >= 2:
+                                decided_faces = (
+                                    _decide_active_speaker_target_faces(
+                                        candidates,
+                                        active_speaker_score_diff=active_speaker_score_diff,
+                                        area_key="area",
+                                    )
+                                    if candidates is not None
+                                    else None
                                 )
-                                if selected is not None:
-                                    current_detections = [selected["bbox"]]
+                                target_faces = decided_faces if decided_faces is not None else 2
                             else:
-                                detections.sort(key=lambda s: s[2] * s[3], reverse=True)
-                                if len(detections) >= target_faces:
-                                    current_detections = detections[:target_faces]
-                                else:
-                                    current_detections = detections[:1]
-                                    target_faces = 1
-                                if target_faces == 2 and len(current_detections) == 2:
-                                    if last_detected_faces is not None and len(last_detected_faces) == 2:
-                                        current_detections = sort_by_proximity(current_detections, last_detected_faces, get_center_rect)
+                                target_faces = 1
+
+                        if focus_active_speaker and target_faces == 1 and candidates is not None:
+                            selected, last_cut_frame = _select_active_speaker_candidate(
+                                candidates,
+                                last_detected_faces,
+                                get_center_rect,
+                                active_speaker_score_diff=active_speaker_score_diff,
+                                dead_zone=dead_zone_px,
+                                camera_transition=camera_transition,
+                                frame_index=frame_index,
+                                last_cut_frame=last_cut_frame,
+                                fps=fps,
+                                area_key="area",
+                            )
+                            if selected is not None:
+                                current_detections = [selected["bbox"]]
                         else:
                             # Sort detections by approximate Area (w*h) descending to pick main faces first
                             detections.sort(key=lambda s: s[2] * s[3], reverse=True)
-                            
                             if len(detections) >= target_faces:
                                 current_detections = detections[:target_faces]
-                            elif len(detections) > 0:
-                                # Fallback
-                                current_detections = detections[:1] 
-                                target_faces = 1 
-                            
-                            # Apply Consistency Check (Proximity)
+                            else:
+                                current_detections = detections[:1]
+                                target_faces = 1
+
                             if target_faces == 2 and len(current_detections) == 2:
-                                 if last_detected_faces is not None and len(last_detected_faces) == 2:
-                                     current_detections = sort_by_proximity(current_detections, last_detected_faces, get_center_rect)
+                                if last_detected_faces is not None and len(last_detected_faces) == 2:
+                                    current_detections = sort_by_proximity(current_detections, last_detected_faces, get_center_rect)
 
                         current_detections, is_stable = _apply_dead_zone(
                             current_detections, last_detected_faces, get_center_rect, dead_zone_px
                         )
-                        if is_stable:
+                        if is_stable and (camera_transition == "hard_cut" or transition_duration <= 0 or len(transition_frames) == 0):
                             transition_frames = []
                     elif focus_active_speaker:
                         faces_activity_state = []
@@ -1298,13 +1315,16 @@ def generate_short_insightface(input_file, output_file, index, project_folder, f
                          
                              print(f"DEBUG: Frame {frame_index} | {pos1} (MAR: {f1.get('mouth_ratio',0):.3f}, Mov: {f1.get('motion_val',0):.1f}, Score: {score1:.1f}) | {pos2} (MAR: {f2.get('mouth_ratio',0):.3f}, Mov: {f2.get('motion_val',0):.1f}, Score: {score2:.1f})")
 
-                             diff = score1 - score2
-                             if score1 > 0 and diff > active_speaker_score_diff:
+                             decided_faces = _decide_active_speaker_target_faces(
+                                 faces,
+                                 active_speaker_score_diff=active_speaker_score_diff,
+                                 area_key="effective_area",
+                             )
+                             if decided_faces == 1:
                                  target_faces = 1
                                  decided = True
-                                 print(f"DEBUG: Active Speaker Focus Triggered! Diff ({diff:.2f}) > Thresh ({active_speaker_score_diff}). Focusing on dominant speaker.")
-                             
-                             elif score1 > 4.0 and score2 > 4.0:
+                                 print(f"DEBUG: Active Speaker Focus Triggered! Diff ({score1 - score2:.2f}) > Thresh ({active_speaker_score_diff}). Focusing on dominant speaker.")
+                             elif decided_faces == 2:
                                  target_faces = 2
                                  decided = True
                                  print(f"DEBUG: Dual Active Speakers! Both scores > 4.0. Forcing Split Mode.")

@@ -273,7 +273,7 @@ def build_parser():
     parser.add_argument("--face-confidence-threshold", type=float, default=0.30, help="Face detection confidence threshold (0.0 - 1.0) (default: 0.30)")
     parser.add_argument("--face-dead-zone", type=str, default="40", help="Camera movement dead zone in pixels (default: 40)") # str to support future "auto"
     parser.add_argument("--camera-transition", choices=["smooth", "hard_cut"], default="smooth", help="Camera transition mode: 'smooth' or 'hard_cut'")
-    parser.add_argument("--focus-active-speaker", action="store_true", help="Enable experimental active speaker focus (InsightFace only)")
+    parser.add_argument("--focus-active-speaker", action="store_true", help="Enable active speaker focus")
     parser.add_argument("--active-speaker-mar", type=float, default=0.03, help="Mouth Aspect Ratio threshold for active speaker (0.0 - 1.0) (default: 0.03)")
     parser.add_argument("--active-speaker-score-diff", type=float, default=1.5, help="Score difference to focus on active speaker (default: 1.5)")
     parser.add_argument("--include-motion", action="store_true", help="Include motion (body/head movement) in activity score")

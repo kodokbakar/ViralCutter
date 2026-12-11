@@ -979,3 +979,85 @@ class TestCameraHardCut(unittest.TestCase):
                         delattr(scripts_pkg, attr)
                     else:
                         setattr(scripts_pkg, attr, prev_val)
+
+    def test_mediapipe_auto_mode_focus_active_speaker_cuts_to_speaker(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir)
+            final_dir = proj / "final"
+            final_dir.mkdir()
+            in_file = str(proj / "orig.mp4")
+            out_file = str(final_dir / "temp_video_no_audio_0.mp4")
+            timing = {"v_start": 0.0, "a_start": 0.0, "has_audio": False, "r_fps": 10.0, "avg_fps": 10.0}
+            total_frames = 12
+            frames = [_make_frame_obj() for _ in range(total_frames)]
+            cap = _make_cap(fps=10.0, frames=frames)
+
+            left_face = (100, 200, 100, 100)   # center (150, 250)
+            right_face = (800, 200, 120, 120)  # center (860, 260)
+
+            detect_seq = []
+            mesh_seq = []
+            for idx in range(total_frames):
+                detect_seq.append([left_face, right_face])
+                if idx <= 3:
+                    # Left talking (scores: 1.0, 2.5, 4.0, 5.5), Right silent (0.0)
+                    l_mar, r_mar = 0.12, 0.0
+                elif idx <= 7:
+                    # Both talking -> Left leads (7.0..11.5) vs Right (1.0..5.5)
+                    l_mar, r_mar = 0.12, 0.12
+                else:
+                    # Left stops, Right continues -> frame 9 hits dual > 4.0 split, frame 10+ cuts to Right
+                    l_mar, r_mar = 0.0, 0.12
+
+                mesh_seq.append(
+                    types.SimpleNamespace(
+                        multi_face_landmarks=[
+                            _make_mediapipe_face_landmarks(150, 250, l_mar),
+                            _make_mediapipe_face_landmarks(860, 260, r_mar),
+                        ]
+                    )
+                )
+
+            face_mesh = MagicMock()
+            face_mesh.process.side_effect = mesh_seq
+            crop_events = []
+
+            def _capture_single(_frame, bbox):
+                crop_events.append(("single", tuple(bbox)))
+                return object()
+
+            def _capture_two(_frame, bboxes):
+                crop_events.append(("two", [tuple(b) for b in bboxes]))
+                return object()
+
+            with patch.object(edit_video.cv2, "VideoCapture", return_value=cap), \
+                 patch.object(edit_video.cv2, "VideoWriter", MagicMock()), \
+                 patch.object(edit_video.cv2, "cvtColor", side_effect=lambda f, _c: f), \
+                 patch.object(edit_video, "detect_face_or_body_two_faces", side_effect=detect_seq), \
+                 patch.object(edit_video, "crop_and_resize_single_face", side_effect=_capture_single), \
+                 patch.object(edit_video, "crop_and_resize_two_faces", side_effect=_capture_two), \
+                 patch.object(edit_video, "finalize_video"):
+                edit_video.generate_short_mediapipe(
+                    in_file, out_file, 0, "auto", str(proj), str(final_dir),
+                    MagicMock(), face_mesh, MagicMock(),
+                    detection_period=0.1,
+                    dead_zone=40,
+                    focus_active_speaker=True,
+                    active_speaker_mar=0.03,
+                    active_speaker_score_diff=1.5,
+                    active_speaker_decay=2.0,
+                    camera_transition="hard_cut",
+                    _preprocessed_input="cfr.mp4",
+                    _media_timing=timing,
+                )
+
+            # Frame 0: diff 1.0 <= 1.5 -> 2-face split
+            self.assertEqual(crop_events[0][0], "two")
+            # Frames 1..8: Left is dominant speaker -> single-face crop focused on Left
+            for idx in range(1, 9):
+                self.assertEqual(crop_events[idx], ("single", left_face), f"Frame {idx} should focus Left")
+            # Frame 9: both scores > 4.0 and diff 1.0 <= 1.5 -> dual active speakers split mode
+            self.assertEqual(crop_events[9][0], "two")
+            # Frames 10..11: Right is dominant speaker -> single-face crop focused on Right
+            for idx in range(10, 12):
+                self.assertEqual(crop_events[idx], ("single", right_face), f"Frame {idx} should focus Right")
