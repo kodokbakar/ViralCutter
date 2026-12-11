@@ -4,7 +4,7 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from viralcutter_mcp.security import (
     ValidationError,
@@ -214,6 +214,11 @@ def render_clips(
     face_model: str = "insightface",
     face_mode: str = "auto",
     no_face_mode: str = "padding",
+    face_dead_zone: Optional[Union[str, int, float]] = None,
+    focus_active_speaker: Optional[bool] = None,
+    camera_transition: Optional[str] = None,
+    active_speaker_mar: Optional[float] = None,
+    active_speaker_score_diff: Optional[float] = None,
     gaming_layout: str = "split_30_70",
     gaming_facecam_crop: Optional[str] = None,
     gaming_gameplay_crop: Optional[str] = None,
@@ -249,41 +254,53 @@ def render_clips(
     )
 
     job_manager, JobRunRequest = _get_job_manager_and_request()
-    req = JobRunRequest(
-        input_source="existing",
-        project_name=proj_dir.name,
-        project_path=str(proj_dir),
-        segments=seg_count,
-        workflow=workflow,
-        pipeline_mode=pipeline_mode,
-        orientation=orientation,
-        smart_clipping=smart_clipping,
-        smart_clipping_mode=smart_clipping_mode,
-        smart_remove_dead_air=smart_remove_dead_air,
-        smart_silence_threshold=smart_silence_threshold,
-        face_model=face_model,
-        face_mode=face_mode,
-        no_face_mode=no_face_mode,
-        gaming_layout=gaming_layout,
-        gaming_facecam_crop=gaming_facecam_crop,
-        gaming_gameplay_crop=gaming_gameplay_crop,
-        gaming_killfeed_crop=gaming_killfeed_crop,
-        manual_crop=manual_crop,
-        use_custom_subs=bool(merged_sub_config),
-        subtitle_config=merged_sub_config,
-        enable_hook_header=enable_hook_header,
-        hook_header_style=hook_header_style,
-        watermark_mode=watermark_mode,
-        watermark_image=validated_wm_image,
-        watermark_text=watermark_text or "",
-        enable_html_broll=enable_html_broll,
-        enable_broll_sfx=enable_broll_sfx,
-        broll_sfx_volume=broll_sfx_volume,
-        translate_target=translate_target,
-        use_existing_segments=True,
-        ai_backend="manual",
-        skip_prompts=True,
-    )
+    req_kwargs: Dict[str, Any] = {
+        "input_source": "existing",
+        "project_name": proj_dir.name,
+        "project_path": str(proj_dir),
+        "segments": seg_count,
+        "workflow": workflow,
+        "pipeline_mode": pipeline_mode,
+        "orientation": orientation,
+        "smart_clipping": smart_clipping,
+        "smart_clipping_mode": smart_clipping_mode,
+        "smart_remove_dead_air": smart_remove_dead_air,
+        "smart_silence_threshold": smart_silence_threshold,
+        "face_model": face_model,
+        "face_mode": face_mode,
+        "no_face_mode": no_face_mode,
+        "gaming_layout": gaming_layout,
+        "gaming_facecam_crop": gaming_facecam_crop,
+        "gaming_gameplay_crop": gaming_gameplay_crop,
+        "gaming_killfeed_crop": gaming_killfeed_crop,
+        "manual_crop": manual_crop,
+        "use_custom_subs": bool(merged_sub_config),
+        "subtitle_config": merged_sub_config,
+        "enable_hook_header": enable_hook_header,
+        "hook_header_style": hook_header_style,
+        "watermark_mode": watermark_mode,
+        "watermark_image": validated_wm_image,
+        "watermark_text": watermark_text or "",
+        "enable_html_broll": enable_html_broll,
+        "enable_broll_sfx": enable_broll_sfx,
+        "broll_sfx_volume": broll_sfx_volume,
+        "translate_target": translate_target,
+        "use_existing_segments": True,
+        "ai_backend": "manual",
+        "skip_prompts": True,
+    }
+    if face_dead_zone is not None:
+        req_kwargs["face_dead_zone"] = str(face_dead_zone)
+    if focus_active_speaker is not None:
+        req_kwargs["focus_active_speaker"] = bool(focus_active_speaker)
+    if camera_transition is not None:
+        req_kwargs["camera_transition"] = str(camera_transition)
+    if active_speaker_mar is not None:
+        req_kwargs["active_speaker_mar"] = float(active_speaker_mar)
+    if active_speaker_score_diff is not None:
+        req_kwargs["active_speaker_score_diff"] = float(active_speaker_score_diff)
+
+    req = JobRunRequest(**req_kwargs)
     job = job_manager.start_job(req)
     if wait:
         res = _wait_for_job(job, timeout=timeout)

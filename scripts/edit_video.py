@@ -102,6 +102,183 @@ def sort_by_proximity(new_faces, old_faces, center_func):
     
     return new_faces
 
+
+def _apply_dead_zone(detections, last_detected_faces, center_func, dead_zone):
+    """Keep last_detected_faces verbatim when all face centers moved <= dead_zone."""
+    if (
+        not detections
+        or not last_detected_faces
+        or len(last_detected_faces) != len(detections)
+        or dead_zone is None
+        or dead_zone < 0
+    ):
+        return detections, False
+
+    for old_face, new_face in zip(last_detected_faces, detections):
+        old_c = center_func(old_face)
+        new_c = center_func(new_face)
+        if math.hypot(old_c[0] - new_c[0], old_c[1] - new_c[1]) > dead_zone:
+            return detections, False
+
+    return last_detected_faces, True
+
+
+def _calculate_mediapipe_mar(face_landmarks, frame_w: int, frame_h: int) -> float:
+    """Compute Mouth Aspect Ratio from MediaPipe FaceMesh inner lips (13,14) and corners (78,308)."""
+    if face_landmarks is None:
+        return 0.0
+    lm_list = getattr(face_landmarks, "landmark", face_landmarks)
+    if not lm_list or len(lm_list) <= 308:
+        return 0.0
+    p13 = lm_list[13]
+    p14 = lm_list[14]
+    p78 = lm_list[78]
+    p308 = lm_list[308]
+    vert = math.hypot((p13.x - p14.x) * frame_w, (p13.y - p14.y) * frame_h)
+    horiz = math.hypot((p78.x - p308.x) * frame_w, (p78.y - p308.y) * frame_h)
+    if horiz < 1e-6:
+        return 0.0
+    return float(vert / horiz)
+
+
+def _match_mediapipe_mar_to_bboxes(detections, multi_face_landmarks, frame_w: int, frame_h: int) -> list:
+    """Match MediaPipe FaceMesh mouth landmarks to (x, y, w, h) face bboxes and return per-bbox MAR."""
+    mars = [0.0] * len(detections)
+    if not detections or not multi_face_landmarks:
+        return mars
+
+    safe_w = max(1, int(frame_w or 1))
+    safe_h = max(1, int(frame_h or 1))
+
+    for face_lm in multi_face_landmarks:
+        lm_list = getattr(face_lm, "landmark", face_lm)
+        if not lm_list or len(lm_list) <= 308:
+            continue
+        mar = _calculate_mediapipe_mar(lm_list, safe_w, safe_h)
+        p78 = lm_list[78]
+        p308 = lm_list[308]
+        p13 = lm_list[13]
+        p14 = lm_list[14]
+        mx = ((p78.x + p308.x) * 0.5) * safe_w
+        my = ((p13.y + p14.y) * 0.5) * safe_h
+
+        best_inside_idx = -1
+        best_inside_dist = float("inf")
+        best_any_idx = -1
+        best_any_dist = float("inf")
+
+        for idx, (bx, by, bw, bh) in enumerate(detections):
+            cx, cy = get_center_rect((bx, by, bw, bh))
+            dist = math.hypot(mx - cx, my - cy)
+            if bx <= mx <= (bx + bw) and by <= my <= (by + bh):
+                if dist < best_inside_dist:
+                    best_inside_dist = dist
+                    best_inside_idx = idx
+            if dist < best_any_dist:
+                best_any_dist = dist
+                best_any_idx = idx
+
+        target_idx = best_inside_idx if best_inside_idx != -1 else best_any_idx
+        if target_idx != -1 and mar > mars[target_idx]:
+            mars[target_idx] = mar
+
+    return mars
+
+
+def _update_activity_scores(
+    candidates,
+    faces_activity_state,
+    active_speaker_mar,
+    active_speaker_decay,
+    motion_bonuses=None,
+):
+    """Accumulate per-speaker activity_score via center proximity (< 200 px)."""
+    current_state_map = []
+    for idx, cand in enumerate(candidates):
+        is_talking = cand.get("mouth_ratio", 0.0) > active_speaker_mar
+        motion_bonus = motion_bonuses[idx] if motion_bonuses is not None else 0.0
+        my_c = cand["center"]
+
+        best_dist = 9999.0
+        best_idx = -1
+        if faces_activity_state:
+            for i, old_s in enumerate(faces_activity_state):
+                old_c = old_s["center"]
+                dist = math.hypot(my_c[0] - old_c[0], my_c[1] - old_c[1])
+                if dist < best_dist:
+                    best_dist = dist
+                    best_idx = i
+
+        if best_idx != -1 and best_dist < 200:
+            old_val = faces_activity_state[best_idx]["activity"]
+            change = 1.5 if is_talking else -abs(active_speaker_decay)
+            matched_score = max(0.0, min(20.0, old_val + change + motion_bonus))
+        else:
+            matched_score = 1.0 if is_talking else 0.0
+
+        cand["activity_score"] = matched_score
+        current_state_map.append({"center": my_c, "activity": matched_score})
+
+    return current_state_map
+
+
+def _select_active_speaker_candidate(
+    candidates,
+    last_detected_faces,
+    center_func,
+    active_speaker_score_diff,
+    dead_zone,
+    camera_transition,
+    frame_index,
+    last_cut_frame,
+    fps,
+    area_key="area",
+):
+    """Pick dominant active speaker with hard-cut cooldown, or hold closest face during silence/tie."""
+    if not candidates:
+        return None, last_cut_frame
+    if len(candidates) == 1:
+        return candidates[0], last_cut_frame
+
+    by_activity = sorted(
+        candidates,
+        key=lambda c: (c.get("activity_score", 0.0), c.get(area_key, 0.0)),
+        reverse=True,
+    )
+    best = by_activity[0]
+    second = by_activity[1]
+    best_score = float(best.get("activity_score", 0.0))
+    second_score = float(second.get("activity_score", 0.0))
+    has_dominant = best_score > 0.0 and (best_score - second_score) > active_speaker_score_diff
+
+    has_prev_single = last_detected_faces is not None and len(last_detected_faces) == 1
+    if not has_prev_single:
+        if has_dominant or best_score > second_score:
+            return best, frame_index
+        return best, last_cut_frame
+
+    old_center = center_func(last_detected_faces[0])
+    closest = min(
+        candidates,
+        key=lambda c: math.hypot(c["center"][0] - old_center[0], c["center"][1] - old_center[1]),
+    )
+
+    if not has_dominant:
+        return closest, last_cut_frame
+
+    best_dist_to_old = math.hypot(best["center"][0] - old_center[0], best["center"][1] - old_center[1])
+    safe_dead_zone = max(0.0, float(dead_zone)) if dead_zone is not None else 0.0
+    is_different_face = (best is not closest) and (best_dist_to_old > safe_dead_zone)
+
+    if is_different_face:
+        if camera_transition == "hard_cut":
+            hold_frames = int(1.0 * fps)
+            if (frame_index - last_cut_frame) < hold_frames:
+                return closest, last_cut_frame
+        return best, frame_index
+
+    return best, last_cut_frame
+
 def _parse_optional_float(val) -> Optional[float]:
     if val is None:
         return None
@@ -537,7 +714,7 @@ def calculate_mouth_ratio(landmarks):
     
     return h / w
 
-def generate_short_mediapipe(input_file, output_file, index, face_mode, project_folder, final_folder, face_detection, face_mesh, pose, detection_period=None, no_face_mode="padding", _preprocessed_input=None, _media_timing=None):
+def generate_short_mediapipe(input_file, output_file, index, face_mode, project_folder, final_folder, face_detection, face_mesh, pose, detection_period=None, dead_zone=40, focus_active_speaker=False, active_speaker_mar=0.03, active_speaker_score_diff=1.5, active_speaker_decay=2.0, camera_transition="smooth", no_face_mode="padding", _preprocessed_input=None, _media_timing=None):
     try:
         prep_ctx = (
             _prepared_cfr_source(input_file, index, final_folder, timing=_media_timing)
@@ -569,13 +746,19 @@ def generate_short_mediapipe(input_file, output_file, index, face_mode, project_
                 default_seconds=1.0 if face_mode == "2" else 5.0,
             )
 
+            dead_zone_px = _parse_optional_float(dead_zone)
+            if dead_zone_px is None:
+                dead_zone_px = 40.0
+
             last_detected_faces = None
             last_frame_face_positions = None
             last_success_frame = -1000
             max_frames_without_detection = int(3.0 * fps) # 3 seconds timeout
 
-            transition_duration = int(fps)
+            transition_duration = 0 if camera_transition == "hard_cut" else int(fps)
             transition_frames = []
+            faces_activity_state = []
+            last_cut_frame = -int(1.0 * fps)
             coordinate_log = []
 
             for frame_index in range(total_frames):
@@ -599,26 +782,92 @@ def generate_short_mediapipe(input_file, output_file, index, face_mode, project_
                     
                     # Filter detections based on target
                     current_detections = []
+                    is_stable = False
                     if detections:
-                        # Sort detections by approximate Area (w*h) descending to pick main faces first
-                        detections.sort(key=lambda s: s[2] * s[3], reverse=True)
-                        
-                        if len(detections) >= target_faces:
-                            current_detections = detections[:target_faces]
-                        elif len(detections) > 0:
-                            # Fallback
-                            current_detections = detections[:1] 
-                            target_faces = 1 
-                        
-                        # Apply Consistency Check (Proximity)
-                        if target_faces == 2 and len(current_detections) == 2:
-                             if last_detected_faces is not None and len(last_detected_faces) == 2:
-                                 current_detections = sort_by_proximity(current_detections, last_detected_faces, get_center_rect)
+                        if focus_active_speaker:
+                            multi_face_landmarks = None
+                            if face_mesh is not None:
+                                try:
+                                    frame_rgb = cv2.cvtColor(frame, getattr(cv2, "COLOR_BGR2RGB", 4))
+                                    res_mesh = face_mesh.process(frame_rgb)
+                                    multi_face_landmarks = getattr(res_mesh, "multi_face_landmarks", None)
+                                except Exception:
+                                    multi_face_landmarks = None
+                            if hasattr(frame, "shape") and len(frame.shape) >= 2:
+                                h_f, w_f = frame.shape[:2]
+                            else:
+                                h_f, w_f = frame_height, frame_width
+                            mars = _match_mediapipe_mar_to_bboxes(detections, multi_face_landmarks, w_f, h_f)
+                            candidates = [
+                                {
+                                    "bbox": det,
+                                    "center": get_center_rect(det),
+                                    "area": det[2] * det[3],
+                                    "mouth_ratio": mars[idx],
+                                }
+                                for idx, det in enumerate(detections)
+                            ]
+                            faces_activity_state = _update_activity_scores(
+                                candidates,
+                                faces_activity_state,
+                                active_speaker_mar,
+                                active_speaker_decay,
+                            )
+                            if target_faces == 1:
+                                selected, last_cut_frame = _select_active_speaker_candidate(
+                                    candidates,
+                                    last_detected_faces,
+                                    get_center_rect,
+                                    active_speaker_score_diff=active_speaker_score_diff,
+                                    dead_zone=dead_zone_px,
+                                    camera_transition=camera_transition,
+                                    frame_index=frame_index,
+                                    last_cut_frame=last_cut_frame,
+                                    fps=fps,
+                                    area_key="area",
+                                )
+                                if selected is not None:
+                                    current_detections = [selected["bbox"]]
+                            else:
+                                detections.sort(key=lambda s: s[2] * s[3], reverse=True)
+                                if len(detections) >= target_faces:
+                                    current_detections = detections[:target_faces]
+                                else:
+                                    current_detections = detections[:1]
+                                    target_faces = 1
+                                if target_faces == 2 and len(current_detections) == 2:
+                                    if last_detected_faces is not None and len(last_detected_faces) == 2:
+                                        current_detections = sort_by_proximity(current_detections, last_detected_faces, get_center_rect)
+                        else:
+                            # Sort detections by approximate Area (w*h) descending to pick main faces first
+                            detections.sort(key=lambda s: s[2] * s[3], reverse=True)
+                            
+                            if len(detections) >= target_faces:
+                                current_detections = detections[:target_faces]
+                            elif len(detections) > 0:
+                                # Fallback
+                                current_detections = detections[:1] 
+                                target_faces = 1 
+                            
+                            # Apply Consistency Check (Proximity)
+                            if target_faces == 2 and len(current_detections) == 2:
+                                 if last_detected_faces is not None and len(last_detected_faces) == 2:
+                                     current_detections = sort_by_proximity(current_detections, last_detected_faces, get_center_rect)
+
+                        current_detections, is_stable = _apply_dead_zone(
+                            current_detections, last_detected_faces, get_center_rect, dead_zone_px
+                        )
+                        if is_stable:
+                            transition_frames = []
+                    elif focus_active_speaker:
+                        faces_activity_state = []
                     
                     # Check for stability/lookahead could go here but skipping for brevity unless requested.
                     
                     if current_detections and len(current_detections) == target_faces:
-                        if last_frame_face_positions is not None:
+                        if camera_transition == "hard_cut" or transition_duration <= 0:
+                            transition_frames = []
+                        elif not is_stable and last_frame_face_positions is not None:
                             start_faces = np.array(last_frame_face_positions)
                             end_faces = np.array(current_detections)
                             try:
@@ -807,7 +1056,7 @@ def generate_short_haar(input_file, output_file, index, project_folder, final_fo
         
         finalize_video(input_file, output_file, index, fps, project_folder, final_folder, timing_info=timing)
 
-def generate_short_insightface(input_file, output_file, index, project_folder, final_folder, face_mode="auto", detection_period=None, filter_threshold=0.35, two_face_threshold=0.60, confidence_threshold=0.30, dead_zone=40, focus_active_speaker=False, active_speaker_mar=0.03, active_speaker_score_diff=1.5, include_motion=False, active_speaker_motion_deadzone=3.0, active_speaker_motion_sensitivity=0.05, active_speaker_decay=2.0, no_face_mode="padding", _preprocessed_input=None, _media_timing=None):
+def generate_short_insightface(input_file, output_file, index, project_folder, final_folder, face_mode="auto", detection_period=None, filter_threshold=0.35, two_face_threshold=0.60, confidence_threshold=0.30, dead_zone=40, focus_active_speaker=False, active_speaker_mar=0.03, active_speaker_score_diff=1.5, include_motion=False, active_speaker_motion_deadzone=3.0, active_speaker_motion_sensitivity=0.05, active_speaker_decay=2.0, camera_transition="smooth", no_face_mode="padding", _preprocessed_input=None, _media_timing=None):
     """Face detection using InsightFace (SOTA)."""
     print(f"Processing (InsightFace): {input_file} | Mode: {face_mode}")
     
@@ -837,12 +1086,17 @@ def generate_short_insightface(input_file, output_file, index, project_folder, f
         # Dynamic Interval Logic
         next_detection_frame = 0
     
+        dead_zone_px = _parse_optional_float(dead_zone)
+        if dead_zone_px is None:
+            dead_zone_px = 40.0
+
         last_detected_faces = None
         last_frame_face_positions = None
         last_success_frame = -1000
         max_frames_without_detection = int(3.0 * fps) # 3 seconds timeout
+        last_cut_frame = -int(1.0 * fps)
 
-        transition_duration = 4 # Smooth transition over 4 frames (almost continuous)
+        transition_duration = 0 if camera_transition == "hard_cut" else 4 # Smooth transition over 4 frames (almost continuous)
         transition_frames = []
 
         # Current state of face mode (1 or 2)
@@ -997,53 +1251,25 @@ def generate_short_insightface(input_file, output_file, index, project_folder, f
                         global_motion = min(raw_motions)
 
                     # Pass 2: Update Scores for ALL faces
-                    current_state_map = []
+                    motion_bonuses = []
                     for f in faces:
-                         # Helper: Is talking?
-                         is_talking = f.get('mouth_ratio', 0) > active_speaker_mar
-                     
-                         # Calculate Compensated Motion
-                         motion_bonus = 0.0
-                         if include_motion and faces_activity_state:
-                             comp_motion = max(0.0, f.get('_raw_motion', 0.0) - global_motion)
-                             f['motion_val'] = comp_motion # Store for debug
-                         
-                             if comp_motion > active_speaker_motion_deadzone:
-                                  motion_bonus = min(2.5, (comp_motion - active_speaker_motion_deadzone) * active_speaker_motion_sensitivity)
-                         else:
+                        motion_bonus = 0.0
+                        if include_motion and faces_activity_state:
+                            comp_motion = max(0.0, f.get('_raw_motion', 0.0) - global_motion)
+                            f['motion_val'] = comp_motion
+                            if comp_motion > active_speaker_motion_deadzone:
+                                motion_bonus = min(2.5, (comp_motion - active_speaker_motion_deadzone) * active_speaker_motion_sensitivity)
+                        else:
                             f['motion_val'] = 0.0
-                     
-                         # Accumulate Score
-                         matched_score = 0.0
-                     
-                         # Re-find match to update history
-                         my_c = f['center']
-                         best_dist = 9999
-                         best_idx = -1
-                         if faces_activity_state:
-                             for i, old_s in enumerate(faces_activity_state):
-                                 old_c = old_s['center']
-                                 dist = np.sqrt((my_c[0]-old_c[0])**2 + (my_c[1]-old_c[1])**2)
-                                 if dist < best_dist:
-                                     best_dist = dist
-                                     best_idx = i
-                     
-                         if best_idx != -1 and best_dist < 200:
-                             old_val = faces_activity_state[best_idx]['activity']
-                             change = -abs(active_speaker_decay)
-                             if is_talking:
-                                 change = 1.5
-                         
-                             new_val = old_val + change + motion_bonus
-                             # Increased cap to 20.0 to allow motion differences to separate two 'talking' faces
-                             matched_score = max(0.0, min(20.0, new_val))
-                         else:
-                             matched_score = 1.0 if is_talking else 0.0
-                     
-                         f['activity_score'] = matched_score
-                         current_state_map.append({'center': f['center'], 'activity': matched_score})
-                 
-                    faces_activity_state = current_state_map
+                        motion_bonuses.append(motion_bonus)
+
+                    faces_activity_state = _update_activity_scores(
+                        faces,
+                        faces_activity_state,
+                        active_speaker_mar,
+                        active_speaker_decay,
+                        motion_bonuses=motion_bonuses,
+                    )
                 else:
                     faces_activity_state = []
 
@@ -1059,9 +1285,9 @@ def generate_short_insightface(input_file, output_file, index, project_folder, f
                         decided = False
                     
                         if focus_active_speaker:
-                             # EXPERIMENTAL: Decide based on activity
-                             f1 = faces[0]
-                             f2 = faces[1]
+                             faces_by_act = sorted(faces, key=lambda f: f.get('activity_score', 0), reverse=True)
+                             f1 = faces_by_act[0]
+                             f2 = faces_by_act[1]
                              score1 = f1.get('activity_score', 0)
                              score2 = f2.get('activity_score', 0)
                          
@@ -1070,28 +1296,15 @@ def generate_short_insightface(input_file, output_file, index, project_folder, f
                              pos1 = "Top" if y1 < y2 else "Bottom"
                              pos2 = "Top" if y2 < y1 else "Bottom"
                          
-                             # Debug Active Speaker
                              print(f"DEBUG: Frame {frame_index} | {pos1} (MAR: {f1.get('mouth_ratio',0):.3f}, Mov: {f1.get('motion_val',0):.1f}, Score: {score1:.1f}) | {pos2} (MAR: {f2.get('mouth_ratio',0):.3f}, Mov: {f2.get('motion_val',0):.1f}, Score: {score2:.1f})")
 
-
-                             # If one is clearly dominant active speaker
-                             # Lower threshold to make it more sensitive?
-                             # Score difference > 2.0 (approx 2-3 frames of talking difference vs silence)
-                             diff = abs(score1 - score2)
-                             # Check strict dominance first
-                             if diff > active_speaker_score_diff:
-                                 # Pick the winner
+                             diff = score1 - score2
+                             if score1 > 0 and diff > active_speaker_score_diff:
                                  target_faces = 1
                                  decided = True
-                                 # Ensure the list is sorted by activity so [0] is the winner
-                                 if score2 > score1:
-                                     # Swap ensures [0] is the active one for later 1-face crop logic which takes [0]
-                                     faces = [f2, f1]
-                                 print(f"DEBUG: Active Speaker Focus Triggered! Diff ({diff:.2f}) > Thresh ({active_speaker_score_diff}). Focusing on Face {'2' if score2 > score1 else '1'}.")
+                                 print(f"DEBUG: Active Speaker Focus Triggered! Diff ({diff:.2f}) > Thresh ({active_speaker_score_diff}). Focusing on dominant speaker.")
                              
                              elif score1 > 4.0 and score2 > 4.0:
-                                 # Both talking -> 2 faces
-                                 # Raised threshold to 4.0 to avoid noise triggering split
                                  target_faces = 2
                                  decided = True
                                  print(f"DEBUG: Dual Active Speakers! Both scores > 4.0. Forcing Split Mode.")
@@ -1158,34 +1371,33 @@ def generate_short_insightface(input_file, output_file, index, project_folder, f
             
                 if len(faces) >= target_faces:
                     # --- FACE TRACKING / SORTING ---
-                    # Instead of just Area, we prioritize faces closer to the LAST detected face
-                    # This prevents switching to a background person if sizes are similar
-                
-                    if last_detected_faces is not None and len(last_detected_faces) == target_faces:
-                       # Define score function: High Area is good, Low Distance to old is good.
-                       # But simpler: calculate Intersection over Union (IOU) or Distance to old bbox center
-                   
-                       # We want to match existing slots.
-                       # For 1 face:
+                    if target_faces == 1 and focus_active_speaker and len(faces) >= 2:
+                        selected_face, last_cut_frame = _select_active_speaker_candidate(
+                            faces,
+                            last_detected_faces,
+                            get_center_bbox,
+                            active_speaker_score_diff=active_speaker_score_diff,
+                            dead_zone=dead_zone_px,
+                            camera_transition=camera_transition,
+                            frame_index=frame_index,
+                            last_cut_frame=last_cut_frame,
+                            fps=fps,
+                            area_key="effective_area",
+                        )
+                        faces_sorted = [selected_face]
+                    elif last_detected_faces is not None and len(last_detected_faces) == target_faces:
                        if target_faces == 1:
                            old_center = get_center_bbox(last_detected_faces[0])
                        
                            def sort_score(f):
-                               # Distance score (lower is better)
                                dist = np.sqrt((f['center'][0] - old_center[0])**2 + (f['center'][1] - old_center[1])**2)
-                               # EFFECTIVE Area score (higher is better)
-                               # Weight distance more heavily to keep consistency, but allow activity to swap focus if significant
-                               # normalized score?
                                return dist - (f['effective_area'] * 0.0001) 
                        
                            faces_sorted = sorted(faces, key=sort_score)
                        else:
-                           # For 2 faces, just sort by effective area for now as proximity sort happens later
                            faces_sorted = sorted(faces, key=lambda f: f['effective_area'], reverse=True)
                     else:
-                       # No history, sort by effective area
                        if focus_active_speaker and target_faces == 1:
-                            # Pick the one with highest activity score
                             faces_sorted = sorted(faces, key=lambda f: f.get('activity_score', 0), reverse=True)
                        else:
                             faces_sorted = sorted(faces, key=lambda f: f.get('effective_area', 0), reverse=True)
@@ -1218,32 +1430,19 @@ def generate_short_insightface(input_file, output_file, index, project_folder, f
 
                 if detections:
                     # --- STABILIZATION (DEAD ZONE) ---
-                    # Check if movement is small enough to ignore
-                    if last_detected_faces is not None and len(last_detected_faces) == len(detections):
-                        is_stable = True
-                        for i in range(len(detections)):
-                            old_c = get_center_bbox(last_detected_faces[i])
-                            new_c = get_center_bbox(detections[i])
-                            dist = np.sqrt((old_c[0]-new_c[0])**2 + (old_c[1]-new_c[1])**2)
-                        
-                            # Threshold: dead_zone variable (pixels)
-                            # Reduced jitter for talking heads
-                            if dist > dead_zone: 
-                                is_stable = False
-                                break
-                    
-                        if is_stable:
-                            # Keep old position to prevent "shaky cam"
-                            detections = last_detected_faces
-                            # Clear transition logic (snap) or keep it empty
-                            transition_frames = []
+                    detections, is_stable = _apply_dead_zone(
+                        detections, last_detected_faces, get_center_bbox, dead_zone_px
+                    )
+                    if is_stable:
+                        transition_frames = []
                     # ---------------------------------
 
-                    if last_frame_face_positions is not None and len(last_frame_face_positions) == len(detections):
+                    if camera_transition == "hard_cut" or transition_duration <= 0:
+                        transition_frames = []
+                    elif last_frame_face_positions is not None and len(last_frame_face_positions) == len(detections):
                         # Only transition if we decided to MOVE (i.e., not stable)
-                        forced_transition = True
-                        if last_detected_faces is not None and len(detections) == len(last_detected_faces):
-                             # Manual check to avoid numpy ambiguity
+                        forced_transition = not is_stable
+                        if forced_transition and last_detected_faces is not None and len(detections) == len(last_detected_faces):
                              arrays_equal = True
                              for i in range(len(detections)):
                                  if not np.array_equal(detections[i], last_detected_faces[i]):
@@ -1253,20 +1452,14 @@ def generate_short_insightface(input_file, output_file, index, project_folder, f
                                  forced_transition = False
 
                         if not transition_frames and forced_transition:
-                            # Transition
                             start_faces = np.array(last_frame_face_positions)
                             end_faces = np.array(detections)
-                        
                             steps = transition_duration
                             transition_frames = []
                             for s in range(steps):
                                 t = (s + 1) / steps
                                 interp = (1 - t) * start_faces + t * end_faces
                                 transition_frames.append(interp.astype(int).tolist())
-                        
-                            # Optimization removed to avoid "Ambiguous truth value of array" error
-                            # if detections == last_detected_faces: caused crash
-                    
                     else:
                         # Reset transition if face count changed or first detect
                         transition_frames = []
@@ -1432,7 +1625,7 @@ def generate_short_insightface(input_file, output_file, index, project_folder, f
         return "1"
 
 
-def edit(project_folder="tmp", face_model="insightface", face_mode="auto", detection_period=None, filter_threshold=0.35, two_face_threshold=0.60, confidence_threshold=0.30, dead_zone=40, focus_active_speaker=False, active_speaker_mar=0.03, active_speaker_score_diff=1.5, include_motion=False, active_speaker_motion_deadzone=3.0, active_speaker_motion_sensitivity=0.05, active_speaker_decay=2.0, segments_data=None, no_face_mode="padding"):
+def edit(project_folder="tmp", face_model="insightface", face_mode="auto", detection_period=None, filter_threshold=0.35, two_face_threshold=0.60, confidence_threshold=0.30, dead_zone=40, focus_active_speaker=False, active_speaker_mar=0.03, active_speaker_score_diff=1.5, include_motion=False, active_speaker_motion_deadzone=3.0, active_speaker_motion_sensitivity=0.05, active_speaker_decay=2.0, camera_transition="smooth", segments_data=None, no_face_mode="padding"):
     # Lazy init solutions only when needed to avoid AttributeError if import failed partially
     mp_face_detection = None
     mp_face_mesh = None
@@ -1535,6 +1728,7 @@ def edit(project_folder="tmp", face_model="insightface", face_mode="auto", detec
                                                          active_speaker_motion_deadzone=active_speaker_motion_deadzone,
                                                          active_speaker_motion_sensitivity=active_speaker_motion_sensitivity,
                                                          active_speaker_decay=active_speaker_decay,
+                                                         camera_transition=camera_transition,
                                                          no_face_mode=no_face_mode,
                                                          _preprocessed_input=capture_file,
                                                          _media_timing=timing)
@@ -1553,7 +1747,20 @@ def edit(project_folder="tmp", face_model="insightface", face_mode="auto", detec
                              mp_face_mesh.FaceMesh(static_image_mode=False, max_num_faces=2, refine_landmarks=True, min_detection_confidence=0.2, min_tracking_confidence=0.2) as face_mesh, \
                              mp_pose.Pose(static_image_mode=False, min_detection_confidence=0.5, min_tracking_confidence=0.5) as pose:
                             
-                            generate_short_mediapipe(input_file, output_file, index, face_mode, project_folder, final_folder, face_detection, face_mesh, pose, detection_period=detection_period, no_face_mode=no_face_mode, _preprocessed_input=capture_file, _media_timing=timing)
+                            generate_short_mediapipe(
+                                input_file, output_file, index, face_mode, project_folder, final_folder,
+                                face_detection, face_mesh, pose,
+                                detection_period=detection_period,
+                                dead_zone=dead_zone,
+                                focus_active_speaker=focus_active_speaker,
+                                active_speaker_mar=active_speaker_mar,
+                                active_speaker_score_diff=active_speaker_score_diff,
+                                active_speaker_decay=active_speaker_decay,
+                                camera_transition=camera_transition,
+                                no_face_mode=no_face_mode,
+                                _preprocessed_input=capture_file,
+                                _media_timing=timing,
+                            )
                             # We don't easily know detected mode here without return, assuming '1' or '2' based on last frame? 
                             # Ideally function should return as well.
                             detected_mode = "1" # Placeholder, user didn't complain about stats.

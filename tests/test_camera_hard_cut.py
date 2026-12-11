@@ -1,0 +1,671 @@
+"""Deterministic unit tests for tripod-locked dead-zone, hard-cut framing, and active-speaker switching."""
+
+import importlib
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+
+def _import_edit_video():
+    """Import scripts.edit_video, conditionally stubbing missing cv2/numpy/mediapipe."""
+    saved = {}
+    stubbed = []
+
+    if importlib.util.find_spec("numpy") is None:
+        np_stub = types.ModuleType("numpy")
+
+        class _FakeArray(list):
+            def astype(self, _dtype):
+                return self
+
+            def tolist(self):
+                return list(self)
+
+            def __sub__(self, other):
+                return _FakeArray([a - b for a, b in zip(self, other)])
+
+            def __add__(self, other):
+                return _FakeArray([a + b for a, b in zip(self, other)])
+
+            def __mul__(self, scalar):
+                return _FakeArray([a * scalar for a in self])
+
+            def __rmul__(self, scalar):
+                return _FakeArray([scalar * a for a in self])
+
+        def _array(x, *a, **kw):
+            if isinstance(x, (list, tuple)):
+                return _FakeArray(
+                    [_array(v) if isinstance(v, (list, tuple)) else v for v in x]
+                )
+            return x
+
+        def _linspace(start, stop, num, dtype=None):
+            out = []
+            for s in range(int(num)):
+                t = s / max(1, int(num) - 1) if int(num) > 1 else 1.0
+                row = []
+                for a, b in zip(start, stop):
+                    if isinstance(a, (list, tuple)):
+                        row.append([int((1 - t) * av + t * bv) for av, bv in zip(a, b)])
+                    else:
+                        row.append(int((1 - t) * a + t * b))
+                out.append(row)
+            return out
+
+        def _norm(vec):
+            return sum(float(v) ** 2 for v in vec) ** 0.5
+
+        np_stub.ndarray = _FakeArray
+        np_stub.array = _array
+        np_stub.linspace = _linspace
+        np_stub.sqrt = lambda x: x ** 0.5
+        np_stub.array_equal = lambda a, b: list(a) == list(b)
+        np_stub.linalg = types.SimpleNamespace(norm=_norm)
+        saved["numpy"] = sys.modules.get("numpy")
+        sys.modules["numpy"] = np_stub
+        stubbed.append("numpy")
+
+    if importlib.util.find_spec("cv2") is None:
+        cv2_stub = types.ModuleType("cv2")
+        cv2_stub.CAP_PROP_FPS = 5
+        cv2_stub.CAP_PROP_FRAME_WIDTH = 3
+        cv2_stub.CAP_PROP_FRAME_HEIGHT = 4
+        cv2_stub.CAP_PROP_FRAME_COUNT = 7
+        cv2_stub.COLOR_BGR2GRAY = 6
+        cv2_stub.COLOR_BGR2RGB = 4
+        cv2_stub.VideoWriter_fourcc = lambda *a: 0
+        cv2_stub.VideoCapture = MagicMock()
+        cv2_stub.VideoWriter = MagicMock()
+        cv2_stub.CascadeClassifier = MagicMock()
+        cv2_stub.cvtColor = MagicMock(side_effect=lambda frame, _code: frame)
+        cv2_stub.data = types.SimpleNamespace(haarcascades="")
+        saved["cv2"] = sys.modules.get("cv2")
+        sys.modules["cv2"] = cv2_stub
+        stubbed.append("cv2")
+
+    if importlib.util.find_spec("mediapipe") is None:
+        mp_stub = types.ModuleType("mediapipe")
+        mp_stub.solutions = types.SimpleNamespace(
+            face_detection=MagicMock(),
+            face_mesh=MagicMock(),
+            pose=MagicMock(),
+        )
+        saved["mediapipe"] = sys.modules.get("mediapipe")
+        sys.modules["mediapipe"] = mp_stub
+        stubbed.append("mediapipe")
+
+    try:
+        return importlib.import_module("scripts.edit_video")
+    finally:
+        for mod_name in stubbed:
+            if saved.get(mod_name) is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = saved[mod_name]
+
+
+edit_video = _import_edit_video()
+
+
+def _make_cap(fps=10.0, frames=None, width=1920, height=1080):
+    cap = MagicMock()
+    cap.isOpened.return_value = True
+    frame_list = list(frames) if frames is not None else []
+
+    def _get(prop):
+        if prop == edit_video.cv2.CAP_PROP_FPS:
+            return fps
+        if prop == edit_video.cv2.CAP_PROP_FRAME_WIDTH:
+            return width
+        if prop == edit_video.cv2.CAP_PROP_FRAME_HEIGHT:
+            return height
+        if prop == edit_video.cv2.CAP_PROP_FRAME_COUNT:
+            return len(frame_list)
+        return 0
+
+    cap.get.side_effect = _get
+    cap.read.side_effect = [(True, f) for f in frame_list] + [(False, None)]
+    return cap
+
+
+def _make_frame_obj(width=1920, height=1080):
+    frame = MagicMock()
+    frame.shape = (height, width, 3)
+    return frame
+
+
+def _make_mediapipe_face_landmarks(cx_px, cy_px, mar_ratio, frame_w=1920, frame_h=1080):
+    """Build minimal MediaPipe FaceMesh landmark object with indices 13, 14, 78, 308."""
+    mouth_w = 60.0
+    mouth_h = mouth_w * mar_ratio
+    lms = [types.SimpleNamespace(x=cx_px / frame_w, y=cy_px / frame_h) for _ in range(310)]
+    lms[78] = types.SimpleNamespace(x=(cx_px - mouth_w / 2.0) / frame_w, y=cy_px / frame_h)
+    lms[308] = types.SimpleNamespace(x=(cx_px + mouth_w / 2.0) / frame_w, y=cy_px / frame_h)
+    lms[13] = types.SimpleNamespace(x=cx_px / frame_w, y=(cy_px - mouth_h / 2.0) / frame_h)
+    lms[14] = types.SimpleNamespace(x=cx_px / frame_w, y=(cy_px + mouth_h / 2.0) / frame_h)
+    return types.SimpleNamespace(landmark=lms)
+
+
+def _make_insightface_landmarks_68(cx, cy, mar_ratio):
+    """Build 68-point 3D landmarks array with indices 60, 62, 64, 66 matching calculate_mouth_ratio."""
+    mouth_w = 40.0
+    mouth_h = mouth_w * mar_ratio
+    pts = [[float(cx), float(cy), 0.0] for _ in range(68)]
+    pts[60] = [cx - mouth_w / 2.0, float(cy), 0.0]
+    pts[64] = [cx + mouth_w / 2.0, float(cy), 0.0]
+    pts[62] = [float(cx), cy - mouth_h / 2.0, 0.0]
+    pts[66] = [float(cx), cy + mouth_h / 2.0, 0.0]
+    return edit_video.np.array(pts)
+
+
+class TestCameraHardCut(unittest.TestCase):
+    def test_dead_zone_holds_camera_static_mediapipe(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir)
+            final_dir = proj / "final"
+            final_dir.mkdir()
+            in_file = str(proj / "orig.mp4")
+            out_file = str(final_dir / "temp_video_no_audio_0.mp4")
+            timing = {"v_start": 0.0, "a_start": 0.0, "has_audio": False, "r_fps": 10.0, "avg_fps": 10.0}
+            frames = [_make_frame_obj() for _ in range(4)]
+            cap = _make_cap(fps=10.0, frames=frames)
+
+            # Face moves <= 25 px from initial center (140, 140), all within dead_zone=40
+            detect_seq = [
+                [(100, 100, 80, 80)],
+                [(115, 110, 80, 80)],
+                [(120, 95, 80, 80)],
+                [(85, 105, 80, 80)],
+            ]
+            seen_bboxes = []
+
+            def _capture_crop(_frame, bbox):
+                seen_bboxes.append(tuple(bbox))
+                return object()
+
+            with patch.object(edit_video.cv2, "VideoCapture", return_value=cap), \
+                 patch.object(edit_video.cv2, "VideoWriter", MagicMock()), \
+                 patch.object(edit_video, "detect_face_or_body_two_faces", side_effect=detect_seq), \
+                 patch.object(edit_video, "crop_and_resize_single_face", side_effect=_capture_crop), \
+                 patch.object(edit_video, "finalize_video"):
+                edit_video.generate_short_mediapipe(
+                    in_file, out_file, 0, "1", str(proj), str(final_dir),
+                    MagicMock(), MagicMock(), MagicMock(),
+                    detection_period=0.1,
+                    dead_zone=40,
+                    camera_transition="hard_cut",
+                    _preprocessed_input="cfr.mp4",
+                    _media_timing=timing,
+                )
+
+            self.assertEqual(seen_bboxes, [(100, 100, 80, 80)] * 4)
+
+    def test_dead_zone_holds_camera_static_insightface(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir)
+            final_dir = proj / "final"
+            final_dir.mkdir()
+            in_file = str(proj / "orig.mp4")
+            out_file = str(final_dir / "temp_video_no_audio_0.mp4")
+            timing = {"v_start": 0.0, "a_start": 0.0, "has_audio": False, "r_fps": 10.0, "avg_fps": 10.0}
+            frames = [_make_frame_obj() for _ in range(4)]
+            cap = _make_cap(fps=10.0, frames=frames)
+
+            detect_seq = [
+                [{"bbox": [100, 100, 200, 200], "det_score": 0.95}],
+                [{"bbox": [112, 108, 212, 208], "det_score": 0.95}],
+                [{"bbox": [90, 110, 190, 210], "det_score": 0.95}],
+                [{"bbox": [118, 92, 218, 192], "det_score": 0.95}],
+            ]
+            seen_bboxes = []
+
+            def _capture_crop(_frame, bbox):
+                seen_bboxes.append(list(bbox))
+                return object()
+
+            with patch.object(edit_video.cv2, "VideoCapture", return_value=cap), \
+                 patch.object(edit_video.cv2, "VideoWriter", MagicMock()), \
+                 patch.object(edit_video, "detect_faces_insightface", side_effect=detect_seq), \
+                 patch.object(edit_video, "crop_and_resize_insightface", side_effect=_capture_crop), \
+                 patch.object(edit_video, "finalize_video"):
+                edit_video.generate_short_insightface(
+                    in_file, out_file, 0, str(proj), str(final_dir),
+                    face_mode="1",
+                    detection_period=0.1,
+                    dead_zone=40,
+                    camera_transition="hard_cut",
+                    _preprocessed_input="cfr.mp4",
+                    _media_timing=timing,
+                )
+
+            self.assertEqual(seen_bboxes, [[100, 100, 200, 200]] * 4)
+
+    def test_hard_cut_jumps_without_interpolated_pan_frames(self):
+        # 1) MediaPipe: jump from x=100 to x=600 produces zero intermediate frames in hard_cut
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir)
+            final_dir = proj / "final"
+            final_dir.mkdir()
+            in_file = str(proj / "orig.mp4")
+            out_file = str(final_dir / "temp_video_no_audio_0.mp4")
+            timing = {"v_start": 0.0, "a_start": 0.0, "has_audio": False, "r_fps": 10.0, "avg_fps": 10.0}
+
+            detect_seq = [
+                [(100, 100, 80, 80)],
+                [(600, 100, 80, 80)],
+                [(600, 100, 80, 80)],
+                [(600, 100, 80, 80)],
+            ]
+            hard_cut_bboxes = []
+            cap_hc = _make_cap(fps=10.0, frames=[_make_frame_obj() for _ in range(4)])
+            with patch.object(edit_video.cv2, "VideoCapture", return_value=cap_hc), \
+                 patch.object(edit_video.cv2, "VideoWriter", MagicMock()), \
+                 patch.object(edit_video, "detect_face_or_body_two_faces", side_effect=detect_seq), \
+                 patch.object(edit_video, "crop_and_resize_single_face", side_effect=lambda _f, b: hard_cut_bboxes.append(tuple(b)) or object()), \
+                 patch.object(edit_video, "finalize_video"):
+                edit_video.generate_short_mediapipe(
+                    in_file, out_file, 0, "1", str(proj), str(final_dir),
+                    MagicMock(), MagicMock(), MagicMock(),
+                    detection_period=0.1,
+                    dead_zone=40,
+                    camera_transition="hard_cut",
+                    _preprocessed_input="cfr.mp4",
+                    _media_timing=timing,
+                )
+
+            self.assertEqual(
+                hard_cut_bboxes,
+                [(100, 100, 80, 80), (600, 100, 80, 80), (600, 100, 80, 80), (600, 100, 80, 80)],
+            )
+
+        # 2) InsightFace: hard_cut snaps instantaneously vs smooth interpolates intermediate frames
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir)
+            final_dir = proj / "final"
+            final_dir.mkdir()
+            in_file = str(proj / "orig.mp4")
+            out_file = str(final_dir / "temp_video_no_audio_0.mp4")
+            timing = {"v_start": 0.0, "a_start": 0.0, "has_audio": False, "r_fps": 10.0, "avg_fps": 10.0}
+
+            def _run_insightface(mode):
+                seq = [
+                    [{"bbox": [100, 100, 200, 200], "det_score": 0.95}],
+                    [{"bbox": [600, 100, 700, 200], "det_score": 0.95}],
+                    [{"bbox": [600, 100, 700, 200], "det_score": 0.95}],
+                    [{"bbox": [600, 100, 700, 200], "det_score": 0.95}],
+                    [{"bbox": [600, 100, 700, 200], "det_score": 0.95}],
+                ]
+                seen = []
+                cap = _make_cap(fps=10.0, frames=[_make_frame_obj() for _ in range(5)])
+                with patch.object(edit_video.cv2, "VideoCapture", return_value=cap), \
+                     patch.object(edit_video.cv2, "VideoWriter", MagicMock()), \
+                     patch.object(edit_video, "detect_faces_insightface", side_effect=seq), \
+                     patch.object(edit_video, "crop_and_resize_insightface", side_effect=lambda _f, b: seen.append(list(b)) or object()), \
+                     patch.object(edit_video, "finalize_video"):
+                    edit_video.generate_short_insightface(
+                        in_file, out_file, 0, str(proj), str(final_dir),
+                        face_mode="1",
+                        detection_period=0.1,
+                        dead_zone=40,
+                        camera_transition=mode,
+                        _preprocessed_input="cfr.mp4",
+                        _media_timing=timing,
+                    )
+                return seen
+
+            hc_seen = _run_insightface("hard_cut")
+            smooth_seen = _run_insightface("smooth")
+
+            self.assertEqual(
+                hc_seen,
+                [[100, 100, 200, 200]] + [[600, 100, 700, 200]] * 4,
+            )
+            # Smooth mode interpolates across 4 frames (e.g. x=225, 350, 475, 600)
+            self.assertTrue(any(100 < b[0] < 600 for b in smooth_seen))
+
+    def test_focus_active_speaker_mediapipe_cuts_cooldown_and_silence_lock(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir)
+            final_dir = proj / "final"
+            final_dir.mkdir()
+            in_file = str(proj / "orig.mp4")
+            out_file = str(final_dir / "temp_video_no_audio_0.mp4")
+            # fps=10 -> cooldown = int(1.0 * 10) = 10 frames
+            timing = {"v_start": 0.0, "a_start": 0.0, "has_audio": False, "r_fps": 10.0, "avg_fps": 10.0}
+            total_frames = 17
+            frames = [_make_frame_obj() for _ in range(total_frames)]
+            cap = _make_cap(fps=10.0, frames=frames)
+
+            left_face = (100, 200, 100, 100)   # center (150, 250), area 10000
+            right_face = (800, 200, 120, 120)  # center (860, 260), area 14400 (larger!)
+            left_bigger = (100, 200, 140, 140) # center (170, 270), area 19600 (even larger during silence)
+
+            detect_seq = []
+            mesh_seq = []
+            for idx in range(total_frames):
+                if idx >= 12:
+                    # Both silent, Left is larger area -> must stay locked on Right!
+                    detect_seq.append([left_bigger, right_face])
+                    l_mar, r_mar = 0.0, 0.0
+                elif idx <= 1:
+                    # Left talking -> locks Left at frame 0 (last_cut_frame=0)
+                    detect_seq.append([left_face, right_face])
+                    l_mar, r_mar = 0.12, 0.0
+                else:
+                    # Frames 2..11: Right talking, Left silent -> cooldown holds Left until frame 10!
+                    detect_seq.append([left_face, right_face])
+                    l_mar, r_mar = 0.0, 0.12
+
+                mesh_seq.append(
+                    types.SimpleNamespace(
+                        multi_face_landmarks=[
+                            _make_mediapipe_face_landmarks(150, 250, l_mar),
+                            _make_mediapipe_face_landmarks(860, 260, r_mar),
+                        ]
+                    )
+                )
+
+            face_mesh = MagicMock()
+            face_mesh.process.side_effect = mesh_seq
+            seen_bboxes = []
+
+            with patch.object(edit_video.cv2, "VideoCapture", return_value=cap), \
+                 patch.object(edit_video.cv2, "VideoWriter", MagicMock()), \
+                 patch.object(edit_video.cv2, "cvtColor", side_effect=lambda f, _c: f), \
+                 patch.object(edit_video, "detect_face_or_body_two_faces", side_effect=detect_seq), \
+                 patch.object(edit_video, "crop_and_resize_single_face", side_effect=lambda _f, b: seen_bboxes.append(tuple(b)) or object()), \
+                 patch.object(edit_video, "finalize_video"):
+                edit_video.generate_short_mediapipe(
+                    in_file, out_file, 0, "1", str(proj), str(final_dir),
+                    MagicMock(), face_mesh, MagicMock(),
+                    detection_period=0.1,
+                    dead_zone=40,
+                    focus_active_speaker=True,
+                    active_speaker_mar=0.03,
+                    active_speaker_score_diff=1.5,
+                    active_speaker_decay=2.0,
+                    camera_transition="hard_cut",
+                    _preprocessed_input="cfr.mp4",
+                    _media_timing=timing,
+                )
+
+            # Frames 0..9 locked on Left (frames 2..9 held by 10-frame cooldown despite Right talking)
+            for idx in range(10):
+                self.assertEqual(seen_bboxes[idx], left_face, f"Frame {idx} should stay on Left")
+            # Frame 10..11 hard-cut to Right when cooldown expires
+            self.assertEqual(seen_bboxes[10], right_face)
+            self.assertEqual(seen_bboxes[11], right_face)
+            # Frames 12..16 silent -> stays locked on Right even though Left has larger area
+            for idx in range(12, total_frames):
+                self.assertEqual(seen_bboxes[idx], right_face, f"Frame {idx} should hold Right during silence")
+
+    def test_focus_active_speaker_insightface_cuts_cooldown_and_silence_lock(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir)
+            final_dir = proj / "final"
+            final_dir.mkdir()
+            in_file = str(proj / "orig.mp4")
+            out_file = str(final_dir / "temp_video_no_audio_0.mp4")
+            timing = {"v_start": 0.0, "a_start": 0.0, "has_audio": False, "r_fps": 10.0, "avg_fps": 10.0}
+            total_frames = 17
+            frames = [_make_frame_obj() for _ in range(total_frames)]
+            cap = _make_cap(fps=10.0, frames=frames)
+
+            left_bbox = [100, 200, 200, 300]       # 100x100, center (150, 250)
+            right_bbox = [800, 200, 920, 320]      # 120x120, center (860, 260)
+            left_bigger_bbox = [90, 190, 230, 330] # 140x140, center (160, 260)
+
+            detect_seq = []
+            for idx in range(total_frames):
+                if idx >= 12:
+                    l_mar, r_mar = 0.0, 0.0
+                    lb = left_bigger_bbox
+                elif idx <= 1:
+                    l_mar, r_mar = 0.12, 0.0
+                    lb = left_bbox
+                else:
+                    l_mar, r_mar = 0.0, 0.12
+                    lb = left_bbox
+
+                detect_seq.append([
+                    {
+                        "bbox": lb,
+                        "det_score": 0.95,
+                        "landmark_3d_68": _make_insightface_landmarks_68(150, 250, l_mar),
+                    },
+                    {
+                        "bbox": right_bbox,
+                        "det_score": 0.95,
+                        "landmark_3d_68": _make_insightface_landmarks_68(860, 260, r_mar),
+                    },
+                ])
+
+            seen_bboxes = []
+            with patch.object(edit_video.cv2, "VideoCapture", return_value=cap), \
+                 patch.object(edit_video.cv2, "VideoWriter", MagicMock()), \
+                 patch.object(edit_video, "detect_faces_insightface", side_effect=detect_seq), \
+                 patch.object(edit_video, "crop_and_resize_insightface", side_effect=lambda _f, b: seen_bboxes.append(list(b)) or object()), \
+                 patch.object(edit_video, "finalize_video"):
+                edit_video.generate_short_insightface(
+                    in_file, out_file, 0, str(proj), str(final_dir),
+                    face_mode="1",
+                    detection_period=0.1,
+                    dead_zone=40,
+                    focus_active_speaker=True,
+                    active_speaker_mar=0.03,
+                    active_speaker_score_diff=1.5,
+                    active_speaker_decay=2.0,
+                    camera_transition="hard_cut",
+                    _preprocessed_input="cfr.mp4",
+                    _media_timing=timing,
+                )
+
+            for idx in range(10):
+                self.assertEqual(seen_bboxes[idx], left_bbox, f"Frame {idx} should stay on Left")
+            self.assertEqual(seen_bboxes[10], right_bbox)
+            self.assertEqual(seen_bboxes[11], right_bbox)
+            for idx in range(12, total_frames):
+                self.assertEqual(seen_bboxes[idx], right_bbox, f"Frame {idx} should hold Right during silence")
+
+    def test_edit_forwards_camera_transition_and_speaker_params(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir)
+            cuts = proj / "cuts"
+            cuts.mkdir()
+            (cuts / "000_90_Test_original_scale.mp4").write_bytes(b"fake")
+
+            with patch.object(edit_video, "INSIGHTFACE_AVAILABLE", True), \
+                 patch.object(edit_video, "init_insightface"), \
+                 patch.object(edit_video, "_probe_media_timing", return_value={"has_audio": False, "r_fps": 30.0, "avg_fps": 30.0}), \
+                 patch.object(edit_video, "generate_short_insightface", return_value="1") as mock_if:
+                edit_video.edit(
+                    project_folder=str(proj),
+                    face_model="insightface",
+                    face_mode="1",
+                    dead_zone=55,
+                    focus_active_speaker=True,
+                    active_speaker_mar=0.04,
+                    active_speaker_score_diff=2.0,
+                    active_speaker_decay=1.5,
+                    camera_transition="hard_cut",
+                )
+            self.assertEqual(mock_if.call_count, 1)
+            self.assertEqual(mock_if.call_args.kwargs["camera_transition"], "hard_cut")
+            self.assertEqual(mock_if.call_args.kwargs["dead_zone"], 55)
+            self.assertTrue(mock_if.call_args.kwargs["focus_active_speaker"])
+
+            with patch.object(edit_video, "INSIGHTFACE_AVAILABLE", False), \
+                 patch.object(edit_video, "_probe_media_timing", return_value={"has_audio": False, "r_fps": 30.0, "avg_fps": 30.0}), \
+                 patch.object(edit_video, "generate_short_mediapipe") as mock_mp:
+                edit_video.edit(
+                    project_folder=str(proj),
+                    face_model="mediapipe",
+                    face_mode="1",
+                    dead_zone=55,
+                    focus_active_speaker=True,
+                    active_speaker_mar=0.04,
+                    active_speaker_score_diff=2.0,
+                    active_speaker_decay=1.5,
+                    camera_transition="hard_cut",
+                )
+            self.assertEqual(mock_mp.call_count, 1)
+            self.assertEqual(mock_mp.call_args.kwargs["camera_transition"], "hard_cut")
+            self.assertEqual(mock_mp.call_args.kwargs["dead_zone"], 55)
+            self.assertTrue(mock_mp.call_args.kwargs["focus_active_speaker"])
+            self.assertEqual(mock_mp.call_args.kwargs["active_speaker_mar"], 0.04)
+            self.assertEqual(mock_mp.call_args.kwargs["active_speaker_score_diff"], 2.0)
+            self.assertEqual(mock_mp.call_args.kwargs["active_speaker_decay"], 1.5)
+
+    def test_job_run_request_to_cli_args_hard_cut_flags(self):
+        added_stubs = {}
+        try:
+            import pydantic  # noqa: F401
+        except ImportError:
+            pydantic_stub = types.ModuleType("pydantic")
+
+            class _BaseModel:
+                def __init__(self, **kwargs):
+                    for cls in reversed(type(self).__mro__):
+                        for k, v in cls.__dict__.items():
+                            if k.startswith("_") or callable(v) or isinstance(v, property):
+                                continue
+                            if isinstance(v, _FieldDefault):
+                                setattr(self, k, v.make())
+                            else:
+                                setattr(self, k, v)
+                        for k in getattr(cls, "__annotations__", {}):
+                            if not hasattr(self, k) and k in cls.__dict__:
+                                setattr(self, k, cls.__dict__[k])
+                            elif k == "_temp_files":
+                                setattr(self, k, [])
+                    for k, v in kwargs.items():
+                        setattr(self, k, v)
+
+            class _FieldDefault:
+                def __init__(self, default=None, default_factory=None):
+                    self.default = default
+                    self.default_factory = default_factory
+
+                def make(self):
+                    return self.default_factory() if self.default_factory else self.default
+
+            pydantic_stub.BaseModel = _BaseModel
+            pydantic_stub.Field = lambda default=None, **kw: _FieldDefault(default=default)
+            pydantic_stub.PrivateAttr = lambda default_factory=list, **kw: _FieldDefault(default_factory=default_factory)
+            added_stubs["pydantic"] = pydantic_stub
+
+        try:
+            import fastapi  # noqa: F401
+        except ImportError:
+            fastapi_stub = types.ModuleType("fastapi")
+            fastapi_stub.HTTPException = Exception
+            fastapi_stub.status = types.SimpleNamespace(HTTP_400_BAD_REQUEST=400, HTTP_403_FORBIDDEN=403, HTTP_404_NOT_FOUND=404)
+            added_stubs["fastapi"] = fastapi_stub
+
+        gs_stub = types.ModuleType("scripts.gaming_split")
+        gs_stub.is_vertical_video = lambda *_a, **_kw: False
+        added_stubs["scripts.gaming_split"] = gs_stub
+
+        with patch.dict(sys.modules, added_stubs):
+            if "scripts" in sys.modules:
+                setattr(sys.modules["scripts"], "gaming_split", gs_stub)
+            pre_keys = set(sys.modules.keys())
+            try:
+                sys.modules.pop("webui.backend.schemas.jobs", None)
+                jobs_schema_mod = importlib.import_module("webui.backend.schemas.jobs")
+                req = jobs_schema_mod.JobRunRequest(
+                    input_source="existing",
+                    project_path="/tmp/demo",
+                    face_dead_zone="40",
+                    focus_active_speaker=True,
+                    camera_transition="hard_cut",
+                )
+                cli = req.to_cli_args(python_exec="python3", script_path="main_improved.py")
+                self.assertIn("--camera-transition", cli)
+                self.assertEqual(cli[cli.index("--camera-transition") + 1], "hard_cut")
+                self.assertIn("--face-dead-zone", cli)
+                self.assertEqual(cli[cli.index("--face-dead-zone") + 1], "40")
+                self.assertIn("--focus-active-speaker", cli)
+            finally:
+                for k in list(sys.modules.keys()):
+                    if k not in pre_keys and (k == "webui" or k.startswith("webui.")):
+                        sys.modules.pop(k, None)
+
+    def test_mcp_render_clips_schema_and_handler_forwards_camera_params(self):
+        from viralcutter_mcp.catalog import build_registry
+        from viralcutter_mcp.services import jobs, segments
+
+        reg = build_registry()
+        props = reg.tools["render_clips"].input_schema["properties"]
+        self.assertEqual(props["camera_transition"], {"type": "string", "enum": ["smooth", "hard_cut"]})
+        self.assertEqual(props["face_dead_zone"], {"type": ["string", "number"]})
+        self.assertEqual(props["focus_active_speaker"], {"type": "boolean"})
+        self.assertEqual(props["active_speaker_mar"], {"type": "number", "minimum": 0, "maximum": 1})
+        self.assertEqual(props["active_speaker_score_diff"], {"type": "number", "minimum": 0})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            proj = tmp_path / "mcp_cam_proj"
+            proj.mkdir(parents=True, exist_ok=True)
+            (proj / "input.mp4").write_bytes(b"fake")
+            (proj / "input.json").write_text(json.dumps({"language": "en", "segments": []}), encoding="utf-8")
+
+            started_requests = []
+
+            class _FakeJob:
+                def to_status_response(self):
+                    m = MagicMock()
+                    m.model_dump.return_value = {"job_id": "job_hc", "status": "queued"}
+                    return m
+
+            class _FakeRequest:
+                def __init__(self, **kwargs):
+                    started_requests.append(kwargs)
+
+            fake_jm = MagicMock()
+            fake_jm.start_job.return_value = _FakeJob()
+            fake_jm_mod = types.ModuleType("webui.backend.core.job_manager")
+            fake_jm_mod.job_manager = fake_jm
+            fake_req_mod = types.ModuleType("webui.backend.schemas.jobs")
+            fake_req_mod.JobRunRequest = _FakeRequest
+
+            with patch.dict(os.environ, {"VIRALCUTTER_OUTPUT_DIR": str(tmp_path)}), \
+                 patch.dict(sys.modules, {
+                     "webui.backend.core.job_manager": fake_jm_mod,
+                     "webui.backend.schemas.jobs": fake_req_mod,
+                 }):
+                segments.save_viral_segments("mcp_cam_proj", [{"title": "Clip 1", "start_time": 0, "end_time": 10}])
+
+                jobs.render_clips(
+                    project_name="mcp_cam_proj",
+                    face_mode="1",
+                    face_dead_zone=40,
+                    focus_active_speaker=True,
+                    camera_transition="hard_cut",
+                    active_speaker_mar=0.04,
+                    active_speaker_score_diff=2.0,
+                )
+                req_kwargs = started_requests[-1]
+                self.assertEqual(req_kwargs["face_dead_zone"], "40")
+                self.assertIs(req_kwargs["focus_active_speaker"], True)
+                self.assertEqual(req_kwargs["camera_transition"], "hard_cut")
+                self.assertEqual(req_kwargs["active_speaker_mar"], 0.04)
+                self.assertEqual(req_kwargs["active_speaker_score_diff"], 2.0)
+
+                jobs.render_clips(project_name="mcp_cam_proj")
+                default_kwargs = started_requests[-1]
+                for opt in (
+                    "face_dead_zone",
+                    "focus_active_speaker",
+                    "camera_transition",
+                    "active_speaker_mar",
+                    "active_speaker_score_diff",
+                ):
+                    self.assertNotIn(opt, default_kwargs)
