@@ -267,6 +267,28 @@ def _sanitize_fps(cap_fps, timing: Optional[dict] = None) -> float:
     return 30.0
 
 
+def _resolve_detection_interval_frames(
+    detection_period,
+    fps: float,
+    target_faces: int = 1,
+    default_seconds: Optional[float] = None,
+    default_frames: int = 5,
+) -> int:
+    """Resolve scalar or per-face-count dict detection_period (seconds) into frames."""
+    if detection_period is None:
+        if default_seconds is not None:
+            return max(1, int(default_seconds * fps))
+        return max(1, int(default_frames))
+    if isinstance(detection_period, dict):
+        val = detection_period.get(str(target_faces))
+        if val is None:
+            val = detection_period.get("1")
+        if val is None:
+            val = default_seconds if default_seconds is not None else 0.2
+        return max(1, int(float(val) * fps))
+    return max(1, int(float(detection_period) * fps))
+
+
 def _compute_av_offsets(timing: Optional[dict]) -> tuple:
     """Compute relative (v_offset, a_offset) seconds needed to align A/V start PTS."""
     if not isinstance(timing, dict):
@@ -522,15 +544,13 @@ def generate_short_mediapipe(input_file, output_file, index, face_mode, project_
             out = cv2.VideoWriter(output_file, fourcc, fps, (1080, 1920))
 
             next_detection_frame = 0
-            current_interval = int(5 * fps) # Initial guess
+            current_interval = _resolve_detection_interval_frames(
+                detection_period,
+                fps,
+                target_faces=2 if face_mode == "2" else 1,
+                default_seconds=1.0 if face_mode == "2" else 5.0,
+            )
 
-            # Initial Interval Logic if predefined
-
-            if detection_period is not None:
-                 current_interval = max(1, int(detection_period * fps))
-            elif face_mode == "2":
-                 current_interval = int(1.0 * fps)
-            
             last_detected_faces = None
             last_frame_face_positions = None
             last_success_frame = -1000
@@ -538,6 +558,7 @@ def generate_short_mediapipe(input_file, output_file, index, face_mode, project_
 
             transition_duration = int(fps)
             transition_frames = []
+            coordinate_log = []
 
             for frame_index in range(total_frames):
                 ret, frame = cap.read()
@@ -595,21 +616,14 @@ def generate_short_mediapipe(input_file, output_file, index, face_mode, project_
                         pass
                     
                     # Update next detection frame
-                    step = 5
-                    
-                    if detection_period is not None:
-                        if isinstance(detection_period, dict):
-                             # If we are targeting 2 faces, we use '2' interval, else '1'
-                             key = str(target_faces)
-                             val = detection_period.get(key, detection_period.get('1', 0.2))
-                             step = max(1, int(val * fps))
-                        else:
-                             step = max(1, int(detection_period * fps))
-                    elif target_faces == 2:
-                        step = int(1.0 * fps)
-                    else:
-                        step = int(5) # 5 frames for 1 face
-                    
+                    step = _resolve_detection_interval_frames(
+                        detection_period,
+                        fps,
+                        target_faces=target_faces,
+                        default_seconds=1.0 if target_faces == 2 else None,
+                        default_frames=5,
+                    )
+
                     next_detection_frame = frame_index + step
 
                 if len(transition_frames) > 0:
@@ -695,9 +709,12 @@ def generate_short_haar(input_file, output_file, index, project_folder, final_fo
         out = cv2.VideoWriter(output_file, fourcc, fps, (1080, 1920))
         
         # Logic copied from generate_short_mediapipe
-        detection_interval = int(2 * fps) # Default check every 2 seconds
-        if detection_period is not None:
-            detection_interval = max(1, int(detection_period * fps))
+        detection_interval = _resolve_detection_interval_frames(
+            detection_period,
+            fps,
+            target_faces=1,
+            default_seconds=2.0,
+        )
         last_detected_faces = None
         last_frame_face_positions = None
         last_success_frame = -1000
