@@ -1,5 +1,6 @@
 """Tests for MCP pipeline tools, float coercion, security boundaries, and CLI hooks."""
 
+import inspect
 import json
 import sys
 import threading
@@ -9,11 +10,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from viralcutter_mcp.catalog import build_registry
 from viralcutter_mcp.security import (
     SecurityError,
     ValidationError,
     redact_sensitive_text,
     resolve_input_video_path,
+    resolve_project_dir,
     sanitize_project_name,
 )
 from viralcutter_mcp.services import jobs, projects, segments, subtitles, transcript
@@ -762,3 +765,94 @@ def test_security_edge_cases_traversal_and_redaction(tmp_path, monkeypatch):
     scrubbed = redact_sensitive_text(raw_log)
     for secret in ("inlineSecret99", "spacedSecret88", "live-mcp-tok-42", "AIzaSyTestGoogleKey12345", "sk-test-OpenAIKey987654"):
         assert secret not in scrubbed
+
+
+def test_resolve_project_dir_youtube_titles_and_boundaries(tmp_path, monkeypatch):
+    virals_dir = tmp_path / "virals"
+    virals_dir.mkdir()
+    monkeypatch.setenv("VIRALCUTTER_OUTPUT_DIR", str(virals_dir))
+
+    yt_title = "KEJAR SETORAN - dr. TIRTA!!"
+    yt_proj = _make_sample_project(virals_dir, yt_title)
+    (virals_dir / "uploads").mkdir()
+
+    resolved = resolve_project_dir(yt_title)
+    assert resolved == yt_proj.resolve()
+    assert projects.get_project(yt_title)["name"] == yt_title
+    assert "Rahasia" in transcript.read_transcript(yt_title, format="tagged")["text"]
+
+    for bad_name in ("../evil", "a/b", "a\\b", "", "   ", ".", ".."):
+        with pytest.raises(ValidationError):
+            resolve_project_dir(bad_name)
+
+    for protected_name in ("uploads", "UPLOADS"):
+        with pytest.raises(SecurityError):
+            resolve_project_dir(protected_name)
+
+    outside_dir = tmp_path / "outside_secret"
+    outside_dir.mkdir()
+    escape_link = virals_dir / "escape_link"
+    try:
+        escape_link.symlink_to(outside_dir, target_is_directory=True)
+    except OSError:
+        orig_resolve = Path.resolve
+
+        def _mock_resolve(self, strict=False):
+            if self.name == "escape_link" and self.parent == orig_resolve(virals_dir):
+                return orig_resolve(outside_dir)
+            return orig_resolve(self, strict=strict)
+
+        monkeypatch.setattr(Path, "resolve", _mock_resolve)
+
+    with pytest.raises(SecurityError):
+        resolve_project_dir("escape_link")
+
+
+def test_prepare_video_default_model_is_medium(tmp_path, monkeypatch):
+    assert inspect.signature(jobs.prepare_video).parameters["model"].default == "medium"
+
+    reg = build_registry()
+    model_prop = reg.tools["prepare_video"].input_schema["properties"]["model"]
+    assert model_prop["default"] == "medium"
+
+    monkeypatch.setenv("VIRALCUTTER_OUTPUT_DIR", str(tmp_path))
+    started_requests = []
+
+    class _FakeJob:
+        def to_status_response(self):
+            m = MagicMock()
+            m.model_dump.return_value = {"job_id": "job_med", "status": "running"}
+            return m
+
+    class _FakeRequest:
+        def __init__(self, **kwargs):
+            started_requests.append(kwargs)
+
+    fake_jm = MagicMock()
+    fake_jm.start_job.return_value = _FakeJob()
+
+    fake_jm_mod = types.ModuleType("webui.backend.core.job_manager")
+    fake_jm_mod.job_manager = fake_jm
+    fake_req_mod = types.ModuleType("webui.backend.schemas.jobs")
+    fake_req_mod.JobRunRequest = _FakeRequest
+
+    monkeypatch.setitem(sys.modules, "webui.backend.core.job_manager", fake_jm_mod)
+    monkeypatch.setitem(sys.modules, "webui.backend.schemas.jobs", fake_req_mod)
+
+    res = jobs.prepare_video(url="https://youtube.com/watch?v=medium_check")
+    assert res["job_id"] == "job_med"
+    assert started_requests[-1]["model"] == "medium"
+
+
+def test_windows_installer_and_requirements_pins():
+    req_text = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
+    assert "setuptools<81" in req_text
+    assert "ctranslate2==4.6.0" in req_text
+    assert "av>=11.0.0,<13" in req_text
+
+    for bat_name in ("install_dependencies.bat", "install_dependencies_advanced_LocalLLM.bat"):
+        bat_text = (REPO_ROOT / bat_name).read_text(encoding="utf-8")
+        assert "onnxruntime-gpu==1.20.1" not in bat_text
+        assert "onnxruntime==1.20.1" not in bat_text
+        assert "onnxruntime-gpu" in bat_text
+        assert "onnxruntime" in bat_text

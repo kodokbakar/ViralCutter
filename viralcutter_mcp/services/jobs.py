@@ -135,7 +135,7 @@ def prepare_video(
     gdrive_file_id: Optional[str] = None,
     gdrive_file_name: Optional[str] = None,
     project_name: Optional[str] = None,
-    model: str = "large-v3-turbo",
+    model: str = "medium",
     language: str = "auto",
     whisper_preset: str = "custom",
     video_quality: str = "best",

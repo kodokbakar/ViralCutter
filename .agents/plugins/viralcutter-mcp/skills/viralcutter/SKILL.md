@@ -10,7 +10,7 @@ You are connected to **ViralCutter** via MCP. You perform the editorial viral-mo
 ## 1. Zero-API-Key End-to-End Workflow
 
 1. **Transcribe only (`prepare_video`)**
-   - Call `prepare_video` with `url`, `video_path`, `gdrive_file_id`, `gdrive_url`, or `project_name`, optionally setting `model` (e.g. `large-v3-turbo`), `language`, and `wait=true` (or poll `get_job_status` / `get_job_logs` if `wait=false`).
+   - Call `prepare_video` with `url`, `video_path`, `gdrive_file_id`, `gdrive_url`, or `project_name`, optionally setting `model` (e.g. `medium` or `large-v3`), `language`, and `wait=true` (or poll `get_job_status` / `get_job_logs` if `wait=false`).
    - This runs `main_improved.py --transcribe-only` and writes `input.json`, `input.srt`, `input.tsv`, and `audio_16k.wav` into the project folder.
 
 2. **Inspect rules & read transcript**

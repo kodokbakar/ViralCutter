@@ -113,8 +113,24 @@ def is_protected_project_dir(target_dir: Path, name: str) -> bool:
 
 def resolve_project_dir(project_name: str, must_exist: bool = True) -> Path:
     """Resolve and validate a project directory strictly inside VIRALS_DIR."""
-    safe_name = sanitize_project_name(project_name)
+    if not project_name or not isinstance(project_name, str) or "\0" in project_name:
+        raise ValidationError("Invalid project name: null bytes or empty string")
+    if ".." in project_name or "/" in project_name or "\\" in project_name:
+        raise ValidationError("Path traversal or separators in project name are not allowed")
+    raw_clean = project_name.strip()
+    if not raw_clean or raw_clean in {".", ".."}:
+        raise ValidationError("Project name is invalid")
+
     virals_root = get_virals_dir().resolve()
+    raw_candidate = (virals_root / raw_clean).resolve()
+    if raw_candidate.parent != virals_root:
+        raise SecurityError("Access denied: project path escapes VIRALS directory")
+    if is_protected_project_dir(raw_candidate, raw_clean):
+        raise SecurityError(f"Access denied: '{raw_clean}' is a protected directory")
+    if raw_candidate.is_dir():
+        return raw_candidate
+
+    safe_name = sanitize_project_name(project_name)
     proj_dir = (virals_root / safe_name).resolve()
 
     if proj_dir != virals_root and virals_root not in proj_dir.parents:

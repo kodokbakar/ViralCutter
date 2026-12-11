@@ -24,12 +24,12 @@ if "%gpu_choice%"=="1" (
     echo.
     echo Instalando PyTorch e ONNX para NVIDIA...
     uv pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu124
-    uv pip install onnxruntime-gpu==1.20.1
+    uv pip install onnxruntime-gpu
 ) else (
     echo.
     echo Instalando PyTorch e ONNX para AMD/CPU...
     uv pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
-    uv pip install onnxruntime==1.20.1
+    uv pip install onnxruntime
 )
 
 echo.

@@ -6,8 +6,9 @@ protobuf>=4.25.3,<5
 # WhisperX stack
 whisperx==3.2.0
 faster-whisper==1.0.0
-ctranslate2==4.4.0
-av==11.0.0
+ctranslate2==4.6.0
+av>=11.0.0,<13
+setuptools<81
 transformers==4.35.2
 tokenizers==0.15.2
 huggingface-hub==0.33.5

@@ -240,7 +240,11 @@ def build_registry() -> Registry:
                     "gdrive_file_id": {"type": "string"},
                     "gdrive_file_name": {"type": "string"},
                     "project_name": {"type": "string"},
-                    "model": {"type": "string"},
+                    "model": {
+                        "type": "string",
+                        "default": "medium",
+                        "description": "Whisper model (default: 'medium'; supported: tiny, base, small, medium, large-v1, large-v2, large-v3)",
+                    },
                     "language": {"type": "string"},
                     "whisper_preset": {"type": "string", "enum": ["fast", "balanced", "accurate", "custom"]},
                     "video_quality": {"type": "string", "enum": ["best", "1080p", "720p", "480p"]},
