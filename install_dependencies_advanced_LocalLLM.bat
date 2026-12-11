@@ -24,14 +24,14 @@ if "%gpu_choice%"=="1" (
     echo.
     echo Instalando PyTorch e ONNX para NVIDIA...
     uv pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu124
-    uv pip install onnxruntime-gpu==1.20.1
+    uv pip install onnxruntime-gpu
     echo Instalando LLaMA C++ para NVIDIA...
     uv pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cu124
 ) else (
     echo.
     echo Instalando PyTorch e ONNX para AMD/CPU...
     uv pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
-    uv pip install onnxruntime==1.20.1
+    uv pip install onnxruntime
     echo Instalando LLaMA C++ normal (Requer C++ Build Tools)...
     uv pip install llama-cpp-python
 )
@@ -41,7 +41,9 @@ echo ==========================================
 echo Instalando TODAS as dependencias (INCLUINDO MODELOS LOCAIS LLM)
 echo Atenção: Processo mais demorado. Requer C++ Build Tools.
 echo ==========================================
-uv pip install -r requirements.txt
+powershell -NoProfile -Command "Set-Content -Encoding Ascii -Path (Join-Path $env:TEMP 'viralcutter_uv_overrides.txt') -Value @('av>=11.0.0,<13','ctranslate2==4.6.0')"
+uv pip install --only-binary av --override "%TEMP%\viralcutter_uv_overrides.txt" -r requirements.txt
+del /f /q "%TEMP%\viralcutter_uv_overrides.txt" 2>nul
 
 echo.
 echo ==========================================

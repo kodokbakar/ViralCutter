@@ -6,7 +6,9 @@ Handles Colab environment configuration, cloudflared auto-tunneling, and gracefu
 
 import argparse
 import atexit
+import json
 import os
+import secrets
 import signal
 import sys
 from pathlib import Path
@@ -112,16 +114,46 @@ def launch_modern_webui(args, host: str = "0.0.0.0", port: int = 7860, tunnel_ty
     use_cloudflare = tunnel_type in ["cloudflare", "both"]
     use_ngrok = tunnel_type == "ngrok"
     ngrok_tunnel = None
+    active_public_url: Optional[str] = None
+    had_orig_mcp_token = "VIRALCUTTER_MCP_TOKEN" in os.environ
+    orig_mcp_token = os.environ.get("VIRALCUTTER_MCP_TOKEN")
+
+    def _print_mcp_banner(tunnel_url: str, generated_token: Optional[str]) -> None:
+        mcp_url = f"{tunnel_url.rstrip('/')}/mcp"
+        token_display = generated_token if generated_token else "<YOUR_VIRALCUTTER_MCP_TOKEN>"
+        snippet = json.dumps(
+            {
+                "mcpServers": {
+                    "viralcutter-remote": {
+                        "url": mcp_url,
+                        "headers": {
+                            "Authorization": f"Bearer {token_display}",
+                        },
+                    }
+                }
+            },
+            indent=2,
+        )
+        print("🔌 MCP STREAMABLE HTTP ENDPOINT ACTIVE:")
+        print(f"🔗 MCP URL: {mcp_url}")
+        if generated_token:
+            print(f"🔑 Auto-generated VIRALCUTTER_MCP_TOKEN: {generated_token}")
+        else:
+            print("🔑 Auth: Using existing VIRALCUTTER_MCP_TOKEN from environment")
+        print("📋 Antigravity mcp_config.json snippet:")
+        print(snippet)
+        print("=" * 76 + "\n")
 
     if use_cloudflare:
         print("Starting high-speed Cloudflare Tunnel for FastAPI + React SPA...")
         tunnel = CloudflaredTunnel(port=port, host="127.0.0.1")
         public_url = tunnel.start(timeout=25.0)
         if public_url:
+            active_public_url = public_url
             print("\n" + "=" * 76)
             print("🚀 HIGH-SPEED CLOUDFLARE TUNNEL ACTIVE (FastAPI + React SPA):")
             print(f"🔗 Public URL: {public_url}")
-            print("=" * 76 + "\n")
+            print("=" * 76)
         else:
             print("[WARN] Cloudflare tunnel could not be established; accessing locally/on network.")
 
@@ -131,12 +163,21 @@ def launch_modern_webui(args, host: str = "0.0.0.0", port: int = 7860, tunnel_ty
         token = getattr(args, "ngrok_token", None) or os.environ.get("NGROK_AUTHTOKEN")
         ngrok_tunnel, ngrok_url = start_ngrok_tunnel(port=port, token=token)
         if ngrok_url:
+            active_public_url = ngrok_url
             print("\n" + "=" * 76)
             print("🚀 HIGH-SPEED NGROK TUNNEL ACTIVE (FastAPI + React SPA):")
             print(f"🔗 Public URL: {ngrok_url}")
-            print("=" * 76 + "\n")
+            print("=" * 76)
         else:
             print("[WARN] Ngrok tunnel could not be established; accessing locally/on network.")
+
+    if active_public_url:
+        existing_token = (os.environ.get("VIRALCUTTER_MCP_TOKEN") or "").strip()
+        generated_token: Optional[str] = None
+        if not existing_token:
+            generated_token = secrets.token_urlsafe(24)
+            os.environ["VIRALCUTTER_MCP_TOKEN"] = generated_token
+        _print_mcp_banner(active_public_url, generated_token)
 
     def cleanup():
         nonlocal tunnel, ngrok_tunnel
@@ -147,6 +188,10 @@ def launch_modern_webui(args, host: str = "0.0.0.0", port: int = 7860, tunnel_ty
             from webui.tunnel import stop_ngrok_tunnel
             stop_ngrok_tunnel()
             ngrok_tunnel = None
+        if had_orig_mcp_token and orig_mcp_token is not None:
+            os.environ["VIRALCUTTER_MCP_TOKEN"] = orig_mcp_token
+        else:
+            os.environ.pop("VIRALCUTTER_MCP_TOKEN", None)
     atexit.register(cleanup)
 
     def _sig_handler(signum, frame):
