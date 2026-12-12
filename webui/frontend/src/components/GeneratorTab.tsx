@@ -208,7 +208,7 @@ export const GeneratorTab: React.FC<GeneratorTabProps> = ({
   const [manualCropBox, setManualCropBox] = useState<string>('0.3418,0.0,0.3164,1.0');
   const [sampleFrames, setSampleFrames] = useState<SampleFrameItem[]>([]);
   const [isLoadingSampleFrames, setIsLoadingSampleFrames] = useState<boolean>(false);
-  const [model, setModel] = useState<string>('large-v3-turbo');
+  const [model, setModel] = usePersistedState<string>('whisper_model', 'large-v3-turbo');
   const [customWhisperModel, setCustomWhisperModel] = usePersistedState<string>('custom_whisper_model', '');
   const [workflow, setWorkflow] = useState<'1' | '2' | '3'>('1');
   const [language, setLanguage] = useState<string>('auto');
@@ -896,7 +896,7 @@ export const GeneratorTab: React.FC<GeneratorTabProps> = ({
     const effectiveWorkflow = !burnSubtitles ? '2' : workflow;
     const isCustomModel = model === '__custom__' || !WHISPER_MODEL_PRESETS.has(model);
     const effectiveModel = isCustomModel
-      ? ((model !== '__custom__' ? model : customWhisperModel).trim() || 'medium')
+      ? String((model !== '__custom__' ? model : customWhisperModel) ?? '').trim() || 'medium'
       : model;
 
     const requestPayload: JobRunRequest = {
@@ -917,7 +917,7 @@ export const GeneratorTab: React.FC<GeneratorTabProps> = ({
           : undefined,
       model: effectiveModel,
       language,
-      whisper_prompt: whisperPrompt.trim() || undefined,
+      whisper_prompt: String(whisperPrompt ?? '').trim() || undefined,
       whisper_preset: preset === 'fast' ? 'fast' : preset === 'accurate' ? 'accurate' : 'balanced',
       whisper_batch_size: whisperBatchSize,
       whisper_chunk_size: whisperChunkSize,
@@ -1307,7 +1307,7 @@ export const GeneratorTab: React.FC<GeneratorTabProps> = ({
                     id="custom-whisper-model-input"
                     type="text"
                     aria-label="Custom Whisper Model"
-                    value={model !== '__custom__' ? model : customWhisperModel}
+                    value={model !== '__custom__' ? String(model ?? '') : String(customWhisperModel ?? '')}
                     onChange={(e) => {
                       setCustomWhisperModel(e.target.value);
                       if (model !== '__custom__') {

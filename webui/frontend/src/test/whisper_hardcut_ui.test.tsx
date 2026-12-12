@@ -222,4 +222,209 @@ describe('Whisper Indonesian presets, whisper_prompt, and hard-cut camera contro
     expect(consoleOptions).toContain('cobrayyxx/whisper-small-indo-eng-ct2');
     consoleRender.unmount();
   });
+
+  it('falls back to medium when __custom__ is selected with empty or whitespace custom model', async () => {
+    const runMock = vi.spyOn(jobsApi, 'run').mockResolvedValue({
+      job_id: 'job_whisper_fallback',
+      status: 'started',
+    });
+    vi.spyOn(jobsApi, 'streamLogs').mockReturnValue(() => {});
+
+    const { container, unmount } = renderComponent(
+      <GeneratorTab defaultVideoPath="/videos/podcast.mp4" defaultProjectName="FallbackTest" />
+    );
+
+    const modelSelect = container.querySelector('#whisper-model-select') as HTMLSelectElement;
+    act(() => {
+      setNativeValue(modelSelect, '__custom__');
+    });
+
+    const customInput = container.querySelector('#custom-whisper-model-input') as HTMLInputElement;
+    expect(customInput).toBeTruthy();
+
+    act(() => {
+      setNativeValue(customInput, '   ');
+    });
+
+    const form = container.querySelector('form');
+    await act(async () => {
+      form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+
+    expect(runMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model: 'medium',
+      })
+    );
+
+    unmount();
+  });
+
+  it('persists whisper_model, whisper_prompt, camera_transition, face_dead_zone, and min_cut_hold_seconds across remount and resets model on preset change', async () => {
+    const runMock = vi.spyOn(jobsApi, 'run').mockResolvedValue({
+      job_id: 'job_persist',
+      status: 'started',
+    });
+    vi.spyOn(jobsApi, 'streamLogs').mockReturnValue(() => {});
+
+    const first = renderComponent(
+      <GeneratorTab defaultVideoPath="/videos/podcast.mp4" defaultProjectName="PersistTest" />
+    );
+
+    const modelSelect1 = first.container.querySelector('#whisper-model-select') as HTMLSelectElement;
+    act(() => {
+      setNativeValue(modelSelect1, '__custom__');
+    });
+    const customInput1 = first.container.querySelector('#custom-whisper-model-input') as HTMLInputElement;
+    act(() => {
+      setNativeValue(customInput1, 'cahya/custom-ct2-id');
+      setNativeValue(first.container.querySelector('#whisper-prompt-input') as HTMLInputElement, 'Fartlek, TDEE');
+      setNativeValue(first.container.querySelector('#camera-transition-select') as HTMLSelectElement, 'hard_cut');
+      setNativeValue(first.container.querySelector('#face-dead-zone-input') as HTMLInputElement, '275');
+      setNativeValue(first.container.querySelector('#min-cut-hold-input') as HTMLInputElement, '4.5');
+    });
+
+    first.unmount();
+
+    // Remount and verify persisted values survive in DOM and submit payload
+    const second = renderComponent(
+      <GeneratorTab defaultVideoPath="/videos/podcast.mp4" defaultProjectName="PersistTest" />
+    );
+
+    const modelSelect2 = second.container.querySelector('#whisper-model-select') as HTMLSelectElement;
+    const customInput2 = second.container.querySelector('#custom-whisper-model-input') as HTMLInputElement;
+    expect(modelSelect2.value).toBe('__custom__');
+    expect(customInput2).toBeTruthy();
+    expect(customInput2.value).toBe('cahya/custom-ct2-id');
+    expect((second.container.querySelector('#whisper-prompt-input') as HTMLInputElement).value).toBe('Fartlek, TDEE');
+    expect((second.container.querySelector('#camera-transition-select') as HTMLSelectElement).value).toBe('hard_cut');
+    expect((second.container.querySelector('#face-dead-zone-input') as HTMLInputElement).value).toBe('275');
+    expect((second.container.querySelector('#min-cut-hold-input') as HTMLInputElement).value).toBe('4.5');
+
+    // Switching #generator-preset-select to fast resets model away from __custom__
+    const presetSelect = second.container.querySelector('#generator-preset-select') as HTMLSelectElement;
+    act(() => {
+      setNativeValue(presetSelect, 'fast');
+    });
+
+    expect(modelSelect2.value).toBe('tiny');
+    expect(second.container.querySelector('#custom-whisper-model-input')).toBeNull();
+
+    const form = second.container.querySelector('form');
+    await act(async () => {
+      form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+
+    expect(runMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model: 'tiny',
+        whisper_prompt: 'Fartlek, TDEE',
+        camera_transition: 'hard_cut',
+        face_dead_zone: '275',
+        min_cut_hold_seconds: 4.5,
+      })
+    );
+
+    second.unmount();
+  });
+
+  it('clamps min_cut_hold_seconds to [0, 10] and omits whitespace-only whisper_prompt', async () => {
+    const runMock = vi.spyOn(jobsApi, 'run').mockResolvedValue({
+      job_id: 'job_clamp',
+      status: 'started',
+    });
+    vi.spyOn(jobsApi, 'streamLogs').mockReturnValue(() => {});
+
+    const { container, unmount } = renderComponent(
+      <GeneratorTab defaultVideoPath="/videos/podcast.mp4" defaultProjectName="ClampTest" />
+    );
+
+    const promptInput = container.querySelector('#whisper-prompt-input') as HTMLInputElement;
+    const minCutHoldInput = container.querySelector('#min-cut-hold-input') as HTMLInputElement;
+
+    act(() => {
+      setNativeValue(promptInput, '   \t  ');
+      setNativeValue(minCutHoldInput, '-2');
+    });
+    expect(minCutHoldInput.value).toBe('0');
+
+    act(() => {
+      setNativeValue(minCutHoldInput, '15');
+    });
+    expect(minCutHoldInput.value).toBe('10');
+
+    act(() => {
+      setNativeValue(minCutHoldInput, '');
+    });
+    expect(minCutHoldInput.value).toBe('0');
+
+    const form = container.querySelector('form');
+    await act(async () => {
+      form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+
+    expect(runMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        whisper_prompt: undefined,
+        min_cut_hold_seconds: 0,
+      })
+    );
+
+    unmount();
+  });
+
+  it('supports active_speaker_score_diff values up to 5.0 (e.g. 3.5)', async () => {
+    const runMock = vi.spyOn(jobsApi, 'run').mockResolvedValue({
+      job_id: 'job_score_diff',
+      status: 'started',
+    });
+    vi.spyOn(jobsApi, 'streamLogs').mockReturnValue(() => {});
+
+    const { container, unmount } = renderComponent(
+      <GeneratorTab defaultVideoPath="/videos/podcast.mp4" defaultProjectName="ScoreDiffTest" />
+    );
+
+    const advancedBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Active Speaker & Motion Controls')
+    ) as HTMLButtonElement;
+    expect(advancedBtn).toBeTruthy();
+
+    act(() => {
+      advancedBtn.click();
+    });
+
+    const activeSpeakerCheckbox = Array.from(container.querySelectorAll('label')).find((lbl) =>
+      lbl.textContent?.includes('Focus Active Speaker (Mouth Aspect Ratio)')
+    )?.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(activeSpeakerCheckbox).toBeTruthy();
+
+    act(() => {
+      activeSpeakerCheckbox.click();
+    });
+
+    const scoreDiffSlider = Array.from(container.querySelectorAll('label'))
+      .find((lbl) => lbl.textContent?.startsWith('Score Diff ('))
+      ?.parentElement?.querySelector('input[type="range"]') as HTMLInputElement;
+    expect(scoreDiffSlider).toBeTruthy();
+    expect(scoreDiffSlider.max).toBe('5');
+
+    act(() => {
+      setNativeValue(scoreDiffSlider, '3.5');
+    });
+    expect(scoreDiffSlider.value).toBe('3.5');
+
+    const form = container.querySelector('form');
+    await act(async () => {
+      form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+
+    expect(runMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        focus_active_speaker: true,
+        active_speaker_score_diff: 3.5,
+      })
+    );
+
+    unmount();
+  });
 });
