@@ -272,7 +272,9 @@ def build_parser():
     parser.add_argument("--face-two-threshold", type=float, default=0.60, help="Relative area threshold to trigger 2-face mode (default: 0.60)")
     parser.add_argument("--face-confidence-threshold", type=float, default=0.30, help="Face detection confidence threshold (0.0 - 1.0) (default: 0.30)")
     parser.add_argument("--face-dead-zone", type=str, default="40", help="Camera movement dead zone in pixels (default: 40)") # str to support future "auto"
-    parser.add_argument("--focus-active-speaker", action="store_true", help="Enable experimental active speaker focus (InsightFace only)")
+    parser.add_argument("--camera-transition", choices=["smooth", "hard_cut"], default="smooth", help="Camera transition mode: 'smooth' or 'hard_cut'")
+    parser.add_argument("--min-cut-hold", type=float, default=3.0, help="Minimum hold time in seconds between speaker cuts in hard_cut mode (default: 3.0)")
+    parser.add_argument("--focus-active-speaker", action="store_true", help="Enable active speaker focus")
     parser.add_argument("--active-speaker-mar", type=float, default=0.03, help="Mouth Aspect Ratio threshold for active speaker (0.0 - 1.0) (default: 0.03)")
     parser.add_argument("--active-speaker-score-diff", type=float, default=1.5, help="Score difference to focus on active speaker (default: 1.5)")
     parser.add_argument("--include-motion", action="store_true", help="Include motion (body/head movement) in activity score")
@@ -1327,6 +1329,8 @@ def main():
                     active_speaker_motion_deadzone=args.active_speaker_motion_threshold,
                     active_speaker_motion_sensitivity=args.active_speaker_motion_sensitivity,
                     active_speaker_decay=args.active_speaker_decay,
+                    camera_transition=args.camera_transition,
+                    min_cut_hold_seconds=args.min_cut_hold,
                     segments_data=viral_segments.get("segments", []) if viral_segments else None,
                     no_face_mode=args.no_face_mode
                 )
@@ -1506,6 +1510,8 @@ def main():
                     "two_face_threshold": args.face_two_threshold,
                     "confidence_threshold": args.face_confidence_threshold,
                     "dead_zone": args.face_dead_zone,
+                    "camera_transition": args.camera_transition,
+                    "min_cut_hold_seconds": args.min_cut_hold,
                     "focus_active_speaker": args.focus_active_speaker,
                     "active_speaker_mar": args.active_speaker_mar,
                     "active_speaker_score_diff": args.active_speaker_score_diff,

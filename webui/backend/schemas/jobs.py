@@ -75,6 +75,8 @@ class JobRunRequest(BaseModel):
     face_two_threshold: float = Field(default=0.60, description="Two face threshold")
     face_confidence_threshold: float = Field(default=0.30, description="Confidence threshold")
     face_dead_zone: str = Field(default="40", description="Camera dead zone")
+    camera_transition: str = Field(default="smooth", description="Camera transition mode: smooth or hard_cut")
+    min_cut_hold_seconds: float = Field(default=3.0, ge=0.0, description="Minimum hold seconds between speaker cuts in hard_cut mode")
     focus_active_speaker: bool = Field(default=False, description="Focus active speaker")
     active_speaker_mar: float = Field(default=0.03, description="Mouth aspect ratio threshold")
     active_speaker_score_diff: float = Field(default=1.5, description="Score difference")
@@ -328,6 +330,10 @@ class JobRunRequest(BaseModel):
             cmd.extend(["--face-confidence-threshold", str(float(self.face_confidence_threshold))])
         if self.face_dead_zone is not None:
             cmd.extend(["--face-dead-zone", str(self.face_dead_zone)])
+        if self.camera_transition:
+            cmd.extend(["--camera-transition", str(self.camera_transition)])
+        if self.min_cut_hold_seconds is not None:
+            cmd.extend(["--min-cut-hold", str(float(self.min_cut_hold_seconds))])
 
         if self.focus_active_speaker:
             cmd.append("--focus-active-speaker")
