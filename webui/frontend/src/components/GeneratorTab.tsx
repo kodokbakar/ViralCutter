@@ -47,6 +47,17 @@ export const AI_BACKEND_DEFAULT_CHUNKS: Record<string, number> = {
   local: 30000,
 };
 
+const WHISPER_MODEL_PRESETS = new Set([
+  'large-v3-turbo',
+  'large-v3',
+  'medium',
+  'small',
+  'base',
+  'tiny',
+  'cahya/faster-whisper-medium-id',
+  'cobrayyxx/whisper-small-indo-eng-ct2',
+]);
+
 
 function extractLocalFileSampleFrames(file: File, count = 3): Promise<SampleFrameItem[]> {
   const { promise, resolve } = Promise.withResolvers<SampleFrameItem[]>();
@@ -198,12 +209,14 @@ export const GeneratorTab: React.FC<GeneratorTabProps> = ({
   const [sampleFrames, setSampleFrames] = useState<SampleFrameItem[]>([]);
   const [isLoadingSampleFrames, setIsLoadingSampleFrames] = useState<boolean>(false);
   const [model, setModel] = useState<string>('large-v3-turbo');
+  const [customWhisperModel, setCustomWhisperModel] = usePersistedState<string>('custom_whisper_model', '');
   const [workflow, setWorkflow] = useState<'1' | '2' | '3'>('1');
   const [language, setLanguage] = useState<string>('auto');
 
   // Whisper Performance Tuning (Persisted)
   const [whisperBatchSize, setWhisperBatchSize] = usePersistedState<number>('whisper_batch_size', 8);
   const [whisperChunkSize, setWhisperChunkSize] = usePersistedState<number>('whisper_chunk_size', 10);
+  const [whisperPrompt, setWhisperPrompt] = usePersistedState<string>('whisper_prompt', '');
 
   // Segmentation & Duration Parity Parameters (Persisted)
   const [segments, setSegments] = usePersistedState<number>('segments', 3);
@@ -295,6 +308,8 @@ export const GeneratorTab: React.FC<GeneratorTabProps> = ({
   const [faceTwoThreshold, setFaceTwoThreshold] = usePersistedState<number>('face_two_threshold', 0.60);
   const [faceConfidenceThreshold, setFaceConfidenceThreshold] = usePersistedState<number>('face_confidence_threshold', 0.30);
   const [faceDeadZone, setFaceDeadZone] = usePersistedState<string>('face_dead_zone', '40');
+  const [cameraTransition, setCameraTransition] = usePersistedState<string>('camera_transition', 'smooth');
+  const [minCutHoldSeconds, setMinCutHoldSeconds] = usePersistedState<number>('min_cut_hold_seconds', 3.0);
 
   // Active Speaker & Motion Settings (Persisted)
   const [showFaceAdvanced, setShowFaceAdvanced] = useState<boolean>(false);
@@ -879,6 +894,10 @@ export const GeneratorTab: React.FC<GeneratorTabProps> = ({
     }
     // Determine workflow: if burnSubtitles is false, force Cut Only ("2")
     const effectiveWorkflow = !burnSubtitles ? '2' : workflow;
+    const isCustomModel = model === '__custom__' || !WHISPER_MODEL_PRESETS.has(model);
+    const effectiveModel = isCustomModel
+      ? ((model !== '__custom__' ? model : customWhisperModel).trim() || 'medium')
+      : model;
 
     const requestPayload: JobRunRequest = {
       input_source: inputMode === 'youtube' ? 'youtube' : 'upload',
@@ -896,8 +915,9 @@ export const GeneratorTab: React.FC<GeneratorTabProps> = ({
         orientation === '9:16' && framingMode === 'manual_crop'
           ? manualCropBox
           : undefined,
-      model,
+      model: effectiveModel,
       language,
+      whisper_prompt: whisperPrompt.trim() || undefined,
       whisper_preset: preset === 'fast' ? 'fast' : preset === 'accurate' ? 'accurate' : 'balanced',
       whisper_batch_size: whisperBatchSize,
       whisper_chunk_size: whisperChunkSize,
@@ -927,6 +947,8 @@ export const GeneratorTab: React.FC<GeneratorTabProps> = ({
       face_two_threshold: faceTwoThreshold,
       face_confidence_threshold: faceConfidenceThreshold,
       face_dead_zone: faceDeadZone,
+      camera_transition: cameraTransition,
+      min_cut_hold_seconds: minCutHoldSeconds,
 
       // Active Speaker & Motion
       focus_active_speaker: focusActiveSpeaker,
@@ -1264,7 +1286,7 @@ export const GeneratorTab: React.FC<GeneratorTabProps> = ({
                 <select
                   id="whisper-model-select"
                   aria-label="Whisper Model"
-                  value={model}
+                  value={model === '__custom__' || !WHISPER_MODEL_PRESETS.has(model) ? '__custom__' : model}
                   onChange={(e) => setModel(e.target.value)}
                   className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 focus:outline-none focus:border-red-500"
                 >
@@ -1274,7 +1296,28 @@ export const GeneratorTab: React.FC<GeneratorTabProps> = ({
                   <option value="small">small (Lightweight)</option>
                   <option value="base">base (Ultra Fast)</option>
                   <option value="tiny">tiny (Fastest)</option>
+                  <optgroup label="Indonesian Fine-Tuned (CTranslate2)">
+                    <option value="cahya/faster-whisper-medium-id">cahya/faster-whisper-medium-id (Indonesian Medium)</option>
+                    <option value="cobrayyxx/whisper-small-indo-eng-ct2">cobrayyxx/whisper-small-indo-eng-ct2 (Indo-Eng Lightweight)</option>
+                  </optgroup>
+                  <option value="__custom__">Custom Hugging Face / Local Model...</option>
                 </select>
+                {(model === '__custom__' || !WHISPER_MODEL_PRESETS.has(model)) && (
+                  <input
+                    id="custom-whisper-model-input"
+                    type="text"
+                    aria-label="Custom Whisper Model"
+                    value={model !== '__custom__' ? model : customWhisperModel}
+                    onChange={(e) => {
+                      setCustomWhisperModel(e.target.value);
+                      if (model !== '__custom__') {
+                        setModel('__custom__');
+                      }
+                    }}
+                    placeholder="e.g. cahya/faster-whisper-medium-id or local model path"
+                    className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-red-500"
+                  />
+                )}
               </div>
 
               <div className="space-y-1.5">
@@ -1331,6 +1374,21 @@ export const GeneratorTab: React.FC<GeneratorTabProps> = ({
                   className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 focus:outline-none focus:border-red-500"
                 />
               </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="whisper-prompt-input" className="block text-xs font-medium text-zinc-300">
+                Whisper Prompt (Optional Vocabulary Hint)
+              </label>
+              <input
+                id="whisper-prompt-input"
+                type="text"
+                aria-label="Whisper Prompt"
+                value={whisperPrompt}
+                onChange={(e) => setWhisperPrompt(e.target.value)}
+                placeholder="e.g. dr. Tirta, Marapthon, Fartlek, TDEE (nama orang, istilah, slang)"
+                className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-red-500"
+              />
             </div>
 
             {/* 4. Segmentation & Timing Parity Controls */}
@@ -1804,6 +1862,61 @@ export const GeneratorTab: React.FC<GeneratorTabProps> = ({
                 </select>
               </div>
 
+              {/* Camera Transition, Dead Zone & Hard-Cut Hold */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="space-y-1">
+                  <label htmlFor="camera-transition-select" className="text-[11px] text-zinc-400 block">
+                    Camera Transition
+                  </label>
+                  <select
+                    id="camera-transition-select"
+                    aria-label="Camera Transition"
+                    value={cameraTransition}
+                    onChange={(e) => setCameraTransition(e.target.value)}
+                    className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-xs text-zinc-100"
+                  >
+                    <option value="smooth">Smooth Pan (Default)</option>
+                    <option value="hard_cut">Hard Cut (Static Speaker Lock)</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label htmlFor="face-dead-zone-input" className="text-[11px] text-zinc-400 block">
+                    Dead Zone (px)
+                  </label>
+                  <input
+                    id="face-dead-zone-input"
+                    type="number"
+                    aria-label="Dead Zone (px)"
+                    min={0}
+                    max={500}
+                    value={faceDeadZone}
+                    onChange={(e) => setFaceDeadZone(e.target.value)}
+                    className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-xs text-zinc-100"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label htmlFor="min-cut-hold-input" className="text-[11px] text-zinc-400 block">
+                    Min Cut Hold (s)
+                  </label>
+                  <input
+                    id="min-cut-hold-input"
+                    type="number"
+                    aria-label="Min Cut Hold (s)"
+                    min={0}
+                    max={10}
+                    step={0.5}
+                    value={minCutHoldSeconds}
+                    onChange={(e) => {
+                      const parsed = parseFloat(e.target.value);
+                      setMinCutHoldSeconds(Number.isNaN(parsed) ? 0 : Math.max(0, Math.min(10, parsed)));
+                    }}
+                    className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-xs text-zinc-100"
+                  />
+                </div>
+              </div>
+
               {/* Collapsible Advanced Speaker & Motion */}
               <button
                 type="button"
@@ -1846,7 +1959,7 @@ export const GeneratorTab: React.FC<GeneratorTabProps> = ({
                         <input
                           type="range"
                           min={0.5}
-                          max={3.0}
+                          max={5.0}
                           step={0.1}
                           value={activeSpeakerScoreDiff}
                           onChange={(e) => setActiveSpeakerScoreDiff(parseFloat(e.target.value))}
