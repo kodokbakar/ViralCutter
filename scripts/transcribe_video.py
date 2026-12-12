@@ -281,6 +281,7 @@ def transcribe(
     chunk_size=None,
     preset_name="custom",
     audio_path=None,
+    initial_prompt=None,
 ):
     start_time = time.time()
 
@@ -422,12 +423,20 @@ def transcribe(
             log_step("No valid subtitles found. Starting full WhisperX transcription.")
             log_step(f"Loading WhisperX model: {model_name}")
 
+            cleaned_prompt = str(initial_prompt).strip() if initial_prompt is not None else None
+            load_model_kwargs = {
+                "compute_type": compute_type,
+                "language": selected_language,
+            }
+            if cleaned_prompt:
+                log_step(f"Using Whisper initial_prompt ({len(cleaned_prompt)} chars)")
+                load_model_kwargs["asr_options"] = {"initial_prompt": cleaned_prompt}
+
             model_load_start = time.time()
             model = whisperx.load_model(
                 model_name,
                 device,
-                compute_type=compute_type,
-                language=selected_language,
+                **load_model_kwargs,
             )
             log_step(f"WhisperX model loaded in {time.time() - model_load_start:.2f}s")
 

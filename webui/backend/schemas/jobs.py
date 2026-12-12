@@ -51,6 +51,7 @@ class JobRunRequest(BaseModel):
     whisper_preset: str = Field(default="custom", description="Preset: fast, balanced, accurate, custom")
     whisper_batch_size: Optional[int] = Field(default=None, ge=1, le=64, description="Whisper batch size override")
     whisper_chunk_size: Optional[int] = Field(default=None, ge=5, le=60, description="Whisper chunk size override")
+    whisper_prompt: Optional[str] = Field(default=None, description="Optional Whisper initial_prompt vocabulary hint")
 
     # AI backend
     ai_backend: str = Field(default="gemini", description="AI backend: gemini, g4f, local, custom, manual")
@@ -286,6 +287,8 @@ class JobRunRequest(BaseModel):
             cmd.extend(["--whisper-batch-size", str(int(self.whisper_batch_size))])
         if self.whisper_chunk_size is not None:
             cmd.extend(["--whisper-chunk-size", str(int(self.whisper_chunk_size))])
+        if self.whisper_prompt and str(self.whisper_prompt).strip():
+            cmd.extend(["--whisper-prompt", str(self.whisper_prompt).strip()])
 
         # AI
         if self.prompt_file:
