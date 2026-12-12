@@ -260,6 +260,10 @@ export const SubtitlesTab: React.FC<SubtitlesTabProps> = ({
                 <option value="small">small (Fast)</option>
                 <option value="base">base (Ultra Fast)</option>
                 <option value="tiny">tiny (Fastest)</option>
+                <optgroup label="Indonesian Fine-Tuned (CTranslate2)">
+                  <option value="cahya/faster-whisper-medium-id">cahya/faster-whisper-medium-id (Indonesian Medium)</option>
+                  <option value="cobrayyxx/whisper-small-indo-eng-ct2">cobrayyxx/whisper-small-indo-eng-ct2 (Indo-Eng Lightweight)</option>
+                </optgroup>
               </select>
             </div>
 
