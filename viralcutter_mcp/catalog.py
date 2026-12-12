@@ -247,6 +247,10 @@ def build_registry() -> Registry:
                     },
                     "language": {"type": "string"},
                     "whisper_preset": {"type": "string", "enum": ["fast", "balanced", "accurate", "custom"]},
+                    "whisper_prompt": {
+                        "type": "string",
+                        "description": "Optional vocabulary hint (speaker names, slang, domain terms) passed to Whisper initial_prompt.",
+                    },
                     "video_quality": {"type": "string", "enum": ["best", "1080p", "720p", "480p"]},
                     "skip_youtube_subs": {"type": "boolean"},
                     "wait": {"type": "boolean"},

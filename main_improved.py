@@ -205,6 +205,12 @@ def build_parser():
     parser.add_argument("--whisper-preset", default="custom", choices=["fast", "balanced", "accurate", "custom"], help="WhisperX transcription preset")
     parser.add_argument("--whisper-batch-size", type=int, help="WhisperX batch size override")
     parser.add_argument("--whisper-chunk-size", type=int, help="WhisperX chunk size override")
+    parser.add_argument(
+        "--whisper-prompt",
+        type=str,
+        default=None,
+        help="Optional initial prompt / vocabulary hint for Whisper transcription (speaker names, slang, domain terms)",
+    )
     parser.add_argument("--ai-backend", choices=["manual", "gemini", "g4f", "local", "custom", "offline"], help="AI backend for viral analysis")
     parser.add_argument("--ai-base-url", help="Base URL for custom OpenAI-compatible API (e.g. 'http://localhost:11434/v1')")
     parser.add_argument("--api-key", help="API Key (required for Gemini or custom cloud AI)")
@@ -854,6 +860,7 @@ def main():
                 chunk_size=args.whisper_chunk_size,
                 preset_name=args.whisper_preset,
                 audio_path=cached_audio,
+                initial_prompt=args.whisper_prompt,
             )
 
         if getattr(args, "transcribe_only", False):
@@ -1501,6 +1508,7 @@ def main():
                     "batch_size": args.whisper_batch_size,
                     "chunk_size": args.whisper_chunk_size,
                     "prompt_file": args.prompt_file,
+                    "whisper_prompt": args.whisper_prompt,
                 },
                 "face_config": {
                     "model": face_model,

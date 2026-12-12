@@ -10,7 +10,8 @@ You are connected to **ViralCutter** via MCP. You perform the editorial viral-mo
 ## 1. Zero-API-Key End-to-End Workflow
 
 1. **Transcribe only (`prepare_video`)**
-   - Call `prepare_video` with `url`, `video_path`, `gdrive_file_id`, `gdrive_url`, or `project_name`, optionally setting `model` (e.g. `medium` or `large-v3`), `language`, and `wait=true` (or poll `get_job_status` / `get_job_logs` if `wait=false`).
+   - Call `prepare_video` with `url`, `video_path`, `gdrive_file_id`, `gdrive_url`, or `project_name`, optionally setting `model` (e.g. `medium` or `large-v3`), `language`, `whisper_prompt`, and `wait=true` (or poll `get_job_status` / `get_job_logs` if `wait=false`).
+   - Set `language` explicitly (e.g. `"id"` for Indonesian, `"en"` for English) whenever known instead of `"auto"`, and optionally pass `whisper_prompt` containing the video title, host/guest names, and domain terms/slang to boost transcription accuracy for proper nouns and loanwords.
    - This runs `main_improved.py --transcribe-only` and writes `input.json`, `input.srt`, `input.tsv`, and `audio_16k.wav` into the project folder.
 
 2. **Inspect rules & read transcript**
@@ -29,7 +30,13 @@ You are connected to **ViralCutter** via MCP. You perform the editorial viral-mo
 
 4. **Render final clips (`render_clips`)**
    - Call `render_clips(project_name=..., ...)` with your chosen mode/layout/preset.
+   - For multi-speaker podcasts, you can choose `face_mode="auto"` or the single-frame tripod-locked Hard Cut framing (`face_mode="1"`, `face_dead_zone="350"`, `focus_active_speaker=True`, `camera_transition="hard_cut"`, `min_cut_hold_seconds=3.0`, `active_speaker_score_diff=3.5`) to prevent dizzying camera panning and lock cleanly onto the active speaker.
    - Use `list_subtitle_presets` and `list_broll_templates` to discover valid preset names (`"Hormozi (Classic)"`, `"MrBeast Clean Hook"`, etc.) and B-roll template IDs.
+
+5. **Auto-Proofread & Reburn Subtitles (Recommended)**
+   - Right after `render_clips` generates `subs/`, call `read_clip_subtitles(project_name=...)` to list subtitle files and `read_clip_subtitles(project_name=..., filename=...)` for each clip.
+   - Proofread and fix misheard slang, speaker/brand names, and English loanwords **strictly preserving all cue timestamps** (`start`/`end`).
+   - Save edits via `update_clip_subtitles(project_name=..., filename=..., cues=[...])`, then call `reburn_subtitles(project_name=..., subtitle_preset=..., enable_hook_header=...)` with your chosen `subtitle_preset` and `enable_hook_header`.
    - When finished, inspect outputs with `list_clips(project_name=...)` or bundle with `export_project(project_name=...)`.
 
 ---
@@ -40,6 +47,7 @@ You are connected to **ViralCutter** via MCP. You perform the editorial viral-mo
 - Choose standalone narrative arcs (`15s`–`90s`) with strong 0–3s hooks and satisfying conclusions.
 - Call `save_viral_segments(project_name=..., mode="podcast", segments=[...])`.
 - Render with `render_clips(project_name=..., pipeline_mode="podcast", orientation="9:16", face_mode="auto", enable_html_broll=True)`.
+- For multi-speaker podcasts where `face_mode="auto"` pans too often, use single-frame tripod-locked Hard Cut framing instead: `render_clips(project_name=..., pipeline_mode="podcast", orientation="9:16", face_mode="1", face_dead_zone="350", focus_active_speaker=True, camera_transition="hard_cut", min_cut_hold_seconds=3.0, active_speaker_score_diff=3.5, enable_html_broll=True)` — this prevents dizzying camera panning and locks onto the active speaker cleanly.
 
 ### B. Smart-Clipping Splicing (`mode="smart_clipping"`)
 - Structure each topic with 3 parts:
