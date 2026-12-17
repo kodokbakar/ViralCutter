@@ -579,6 +579,12 @@ class TestEditVideoSync(unittest.TestCase):
         # Invalid fps falls back to 30.0
         for bad_fps in (0, -10, float("nan"), "bad"):
             self.assertEqual(edit_video._resolve_detection_interval_frames(0.5, bad_fps), 15)
+        # Huge finite floats do not raise OverflowError
+        self.assertEqual(edit_video._resolve_detection_interval_frames(1e308, 30.0, default_frames=5), 5)
+        self.assertEqual(edit_video._resolve_detection_interval_frames({"1": 1e308}, 30.0, default_frames=5), 6)
+        # Integer dict keys supported alongside string keys
+        self.assertEqual(edit_video._resolve_detection_interval_frames({1: 0.2, 2: 1.5}, 10.0, target_faces=1), 2)
+        self.assertEqual(edit_video._resolve_detection_interval_frames({1: 0.2, 2: 1.5}, 10.0, target_faces=2), 15)
 
     def test_generate_short_mediapipe_dict_detection_period_and_no_face_padding(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -853,6 +859,117 @@ class TestEditVideoSync(unittest.TestCase):
             self.assertNotIn(str(clip_path), run_cmds[1])
             self.assertFalse(cfr_path.exists())
             self.assertFalse(out_file.exists())
+
+    def test_generate_short_insightface_handles_non_finite_and_int_dict_detection_period(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir)
+            final_dir = proj / "final"
+            final_dir.mkdir()
+            in_file = str(proj / "orig.mp4")
+            out_file = str(final_dir / "temp_video_no_audio_0.mp4")
+            timing = {"v_start": 0.0, "a_start": 0.0, "has_audio": True, "r_fps": 10.0, "avg_fps": 10.0}
+
+            for bad_period in (float("nan"), float("inf"), 1e308, {"1": "nan", "2": float("inf")}, {1: 0.2, 2: 1.0}):
+                cap = _make_cap(fps=10.0, frames=[object(), object(), object()])
+                writer = MagicMock()
+                with patch.object(edit_video.cv2, "VideoCapture", return_value=cap), \
+                     patch.object(edit_video.cv2, "VideoWriter", return_value=writer), \
+                     patch.object(edit_video, "detect_faces_insightface", return_value=[]), \
+                     patch.object(edit_video, "resize_with_padding", return_value=object()), \
+                     patch.object(edit_video, "finalize_video") as mock_fin:
+                    edit_video.generate_short_insightface(
+                        in_file, out_file, 0, str(proj), str(final_dir),
+                        detection_period=bad_period,
+                        _preprocessed_input=in_file, _media_timing=timing,
+                    )
+                cap.release.assert_called_once()
+                writer.release.assert_called_once()
+                mock_fin.assert_called_once()
+
+    def test_generate_short_releases_handles_on_error_and_raises_when_unopened(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir)
+            final_dir = proj / "final"
+            final_dir.mkdir()
+            in_file = str(proj / "orig.mp4")
+            out_file = str(final_dir / "temp_video_no_audio_0.mp4")
+            timing = {"v_start": 0.0, "a_start": 0.0, "has_audio": False, "r_fps": 10.0, "avg_fps": 10.0}
+
+            # 1. Unopened capture raises RuntimeError and releases cap
+            for fn, extra_args in (
+                (edit_video.generate_short_fallback, ()),
+                (edit_video.generate_short_insightface, ()),
+                (edit_video.generate_short_mediapipe, ("auto", str(proj), str(final_dir), MagicMock(), MagicMock(), MagicMock())),
+                (edit_video.generate_short_haar, ()),
+            ):
+                unopened = _make_cap(opened=False)
+                good_cascade = MagicMock()
+                good_cascade.empty.return_value = False
+                with patch.object(edit_video.cv2, "VideoCapture", return_value=unopened), \
+                     patch.object(edit_video.cv2, "CascadeClassifier", return_value=good_cascade):
+                    with self.assertRaises(RuntimeError):
+                        if fn is edit_video.generate_short_mediapipe:
+                            fn(
+                                in_file, out_file, 0, *extra_args,
+                                _preprocessed_input=in_file, _media_timing=timing,
+                            )
+                        else:
+                            fn(
+                                in_file, out_file, 0, str(proj), str(final_dir),
+                                _preprocessed_input=in_file, _media_timing=timing,
+                            )
+                unopened.release.assert_called_once()
+
+            # 2. Mid-loop error still calls cap.release() and out.release()
+            cap_err_if = _make_cap(fps=10.0, frames=[object()])
+            writer_err_if = MagicMock()
+            writer_err_if.write.side_effect = RuntimeError("disk full")
+            with patch.object(edit_video.cv2, "VideoCapture", return_value=cap_err_if), \
+                 patch.object(edit_video.cv2, "VideoWriter", return_value=writer_err_if), \
+                 patch.object(edit_video, "detect_faces_insightface", return_value=[]), \
+                 patch.object(edit_video, "resize_with_padding", return_value=object()):
+                with self.assertRaises(RuntimeError):
+                    edit_video.generate_short_insightface(
+                        in_file, out_file, 0, str(proj), str(final_dir),
+                        _preprocessed_input=in_file, _media_timing=timing,
+                    )
+            cap_err_if.release.assert_called_once()
+            writer_err_if.release.assert_called_once()
+
+            cap_err_mp = _make_cap(fps=10.0, frames=[object()])
+            writer_err_mp = MagicMock()
+            writer_err_mp.write.side_effect = RuntimeError("disk full")
+            with patch.object(edit_video.cv2, "VideoCapture", return_value=cap_err_mp), \
+                 patch.object(edit_video.cv2, "VideoWriter", return_value=writer_err_mp), \
+                 patch.object(edit_video, "detect_face_or_body_two_faces", return_value=[]), \
+                 patch.object(edit_video, "resize_with_padding", return_value=object()):
+                with self.assertRaises(RuntimeError):
+                    edit_video.generate_short_mediapipe(
+                        in_file, out_file, 0, "auto", str(proj), str(final_dir),
+                        MagicMock(), MagicMock(), MagicMock(),
+                        _preprocessed_input=in_file, _media_timing=timing,
+                    )
+            cap_err_mp.release.assert_called_once()
+            writer_err_mp.release.assert_called_once()
+
+            good_cascade = MagicMock()
+            good_cascade.empty.return_value = False
+            good_cascade.detectMultiScale.return_value = []
+            cap_err_haar = _make_cap(fps=10.0, frames=[object()])
+            writer_err_haar = MagicMock()
+            writer_err_haar.write.side_effect = RuntimeError("disk full")
+            with patch.object(edit_video.cv2, "CascadeClassifier", return_value=good_cascade), \
+                 patch.object(edit_video.cv2, "cvtColor", return_value=object()), \
+                 patch.object(edit_video.cv2, "VideoCapture", return_value=cap_err_haar), \
+                 patch.object(edit_video.cv2, "VideoWriter", return_value=writer_err_haar), \
+                 patch.object(edit_video, "resize_with_padding", return_value=object()):
+                with self.assertRaises(RuntimeError):
+                    edit_video.generate_short_haar(
+                        in_file, out_file, 0, str(proj), str(final_dir),
+                        _preprocessed_input=in_file, _media_timing=timing,
+                    )
+            cap_err_haar.release.assert_called_once()
+            writer_err_haar.release.assert_called_once()
 
 
 if __name__ == "__main__":

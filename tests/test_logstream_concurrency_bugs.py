@@ -84,7 +84,8 @@ def test_windows_cancellation_attribute_error(monkeypatch):
     assert dummy.terminated is True
 
 
-def test_subprocess_non_utf8_output_drops_subsequent_logs():
+def test_subprocess_non_utf8_output_drops_subsequent_logs(monkeypatch):
+    monkeypatch.setenv("VIRALCUTTER_ALLOW_CUSTOM_CMD", "1")
     """
     Bug: Subprocess stdout reader uses text=True without errors='replace'.
     Any invalid UTF-8 byte sequence raises UnicodeDecodeError, aborting the read
@@ -117,7 +118,8 @@ def test_subprocess_non_utf8_output_drops_subsequent_logs():
     )
 
 
-def test_job_completion_clears_active_job():
+def test_job_completion_clears_active_job(monkeypatch):
+    monkeypatch.setenv("VIRALCUTTER_ALLOW_CUSTOM_CMD", "1")
     """
     Bug: JobManager.active_job is never reset to None when a job completes or is cancelled,
     preventing garbage collection of the Job instance and all its buffered events.
@@ -189,7 +191,8 @@ def test_terminate_proc_group_kills_nested_grandchildren():
 
 
 @pytest.mark.anyio
-async def test_concurrent_cancellation_calls_are_safe_and_idempotent():
+async def test_concurrent_cancellation_calls_are_safe_and_idempotent(monkeypatch):
+    monkeypatch.setenv("VIRALCUTTER_ALLOW_CUSTOM_CMD", "1")
     """
     Verify concurrent cancel() invocations on the same Job instance
     resolve safely, with exactly one returning True and no race-induced exceptions.
@@ -212,7 +215,8 @@ async def test_concurrent_cancellation_calls_are_safe_and_idempotent():
     assert job_manager.active_job is None
 
 
-def test_subprocess_pipe_handles_mixed_surrogates_and_cjk_binary_noise():
+def test_subprocess_pipe_handles_mixed_surrogates_and_cjk_binary_noise(monkeypatch):
+    monkeypatch.setenv("VIRALCUTTER_ALLOW_CUSTOM_CMD", "1")
     """
     Verify stdout reader with errors='replace' handles arbitrary invalid byte sequences,
     multibyte CJK fragments, and surrogates without crashing or truncation.
@@ -237,7 +241,8 @@ def test_subprocess_pipe_handles_mixed_surrogates_and_cjk_binary_noise():
     assert any('final_stream_success' in m for m in logs)
 
 
-def test_cancel_job_sync_when_process_already_exited():
+def test_cancel_job_sync_when_process_already_exited(monkeypatch):
+    monkeypatch.setenv("VIRALCUTTER_ALLOW_CUSTOM_CMD", "1")
     """
     Verify cancel_job_sync when process has already terminated
     returns False without exceptions and active_job is None.
