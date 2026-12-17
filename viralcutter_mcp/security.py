@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
-ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".bmp"}
+ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 ALLOWED_SUBTITLE_EXTENSIONS = {".srt", ".vtt", ".ass", ".json"}
 FORBIDDEN_FILENAMES = {"api_config.json", "credentials.json", "token_drive.json", ".env"}
 
@@ -62,10 +62,9 @@ def is_drive_path(path: Any) -> bool:
     try:
         p = Path(str(path)).resolve()
         drive_root = Path("/content/drive").resolve()
-        return p == drive_root or drive_root in p.parents or str(p).startswith("/content/drive")
+        return p == drive_root or drive_root in p.parents
     except Exception:
-        path_str = str(path).replace("\\", "/")
-        return path_str.startswith("/content/drive")
+        return False
 
 
 def sanitize_filename(filename: str) -> str:
@@ -201,7 +200,13 @@ def resolve_input_video_path(video_path: str, transport_mode: str = "stdio") -> 
             raise FileNotFoundError(f"Video path not found: {video_path}")
 
     if target.is_dir():
-        candidate = target / "input.mp4"
+        raw_candidate = target / "input.mp4"
+        if transport_mode == "http":
+            candidate = validate_safe_path(str(raw_candidate), must_exist=True)
+        else:
+            candidate = raw_candidate.resolve()
+            if candidate.name.lower() in FORBIDDEN_FILENAMES:
+                raise SecurityError(f"Access denied to protected file: {candidate.name}")
         if not candidate.is_file():
             raise FileNotFoundError(f"No input.mp4 found in directory: {target}")
         return candidate
@@ -284,11 +289,19 @@ def _strip_port(host: str) -> str:
 
 def is_loopback_host(client_host: str) -> bool:
     host = _strip_port(client_host)
-    return host in {"127.0.0.1", "::1", "localhost", "testclient"}
+    return host in {"127.0.0.1", "::1", "localhost"}
 
 
 def is_proxied_request(headers: Dict[str, str]) -> bool:
-    proxy_headers = {"x-forwarded-for", "cf-connecting-ip", "x-real-ip", "forwarded"}
+    proxy_headers = {
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "cf-connecting-ip",
+        "true-client-ip",
+        "x-real-ip",
+        "forwarded",
+    }
     return any(str(k).lower() in proxy_headers and str(v).strip() for k, v in (headers or {}).items())
 
 
@@ -321,38 +334,86 @@ def authorize_http_request(headers: Dict[str, str], client_host: str = "") -> Tu
     return False, 401, "Unauthorized: VIRALCUTTER_MCP_TOKEN is required for remote or proxied connections"
 
 
+def _normalize_origin(raw_origin: str) -> Optional[str]:
+    """Canonicalize an HTTP(S) origin to 'scheme://host[:port]', or None if invalid."""
+    val = (raw_origin or "").strip()
+    if not val:
+        return None
+    try:
+        parsed = urllib.parse.urlparse(val)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        return None
+    if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.params:
+        return None
+    if parsed.path not in {"", "/"}:
+        return None
+    host = parsed.hostname.lower()
+    host_fmt = f"[{host}]" if ":" in host else host
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        port = None
+    return f"{scheme}://{host_fmt}:{port}" if port is not None else f"{scheme}://{host_fmt}"
+
+
+def _get_allowed_origins_and_hosts() -> Tuple[set, set]:
+    """Build explicit allowed Origin URLs and Host hostnames from local defaults + env."""
+    local_ports: set = {None, 7860, 5173}
+    env_port_raw = os.environ.get("VIRALCUTTER_PORT", "").strip()
+    if env_port_raw.isdigit():
+        env_port = int(env_port_raw)
+        if 1 <= env_port <= 65535:
+            local_ports.add(None if env_port == 80 else env_port)
+
+    allowed_origins: set = set()
+    for lh in ("localhost", "127.0.0.1", "[::1]"):
+        for port in local_ports:
+            allowed_origins.add(f"http://{lh}" if port is None else f"http://{lh}:{port}")
+
+    extra_raw = os.environ.get("VIRALCUTTER_MCP_ALLOWED_ORIGINS", "")
+    for item in extra_raw.split(","):
+        norm = _normalize_origin(item)
+        if norm:
+            allowed_origins.add(norm)
+
+    allowed_hosts: set = {"localhost", "127.0.0.1", "::1"}
+    for origin in allowed_origins:
+        parsed = urllib.parse.urlparse(origin)
+        if parsed.hostname:
+            allowed_hosts.add(parsed.hostname.lower())
+
+    extra_hosts = os.environ.get("VIRALCUTTER_MCP_ALLOWED_HOSTS", "")
+    for item in extra_hosts.split(","):
+        h = _strip_port(item)
+        if h:
+            allowed_hosts.add(h)
+
+    return allowed_origins, allowed_hosts
+
+
 def validate_origin_header(headers: Dict[str, str], host_header: str = "") -> Tuple[bool, str]:
-    """Prevent DNS rebinding by validating browser Origin headers if present."""
+    """Prevent DNS rebinding by validating Host and Origin headers against an explicit allowlist."""
+    allowed_origins, allowed_hosts = _get_allowed_origins_and_hosts()
+
+    raw_host = (host_header or _get_header_ci(headers, "host")).strip()
+    if raw_host:
+        if any(ch in raw_host for ch in (",", "@", "/", "\\")) or any(ch.isspace() for ch in raw_host):
+            return False, "Forbidden: invalid Host header"
+        host_only = _strip_port(raw_host)
+        if not host_only or host_only not in allowed_hosts:
+            return False, f"Forbidden: Host '{raw_host}' is not allowed"
+
     origin = _get_header_ci(headers, "origin").strip()
     if not origin:
         return True, ""
 
-    parsed = urllib.parse.urlparse(origin)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+    norm_origin = _normalize_origin(origin)
+    if norm_origin is None:
         return False, "Forbidden: invalid Origin header"
 
-    origin_host = parsed.hostname.lower()
-    if origin_host in {"localhost", "127.0.0.1", "::1"}:
+    if norm_origin in allowed_origins:
         return True, ""
-
-    candidate_hosts = set()
-    for raw_h in (
-        host_header,
-        _get_header_ci(headers, "x-forwarded-host"),
-        _get_header_ci(headers, "host"),
-    ):
-        for part in str(raw_h or "").split(","):
-            h = _strip_port(part)
-            if h:
-                candidate_hosts.add(h)
-
-    if origin_host in candidate_hosts:
-        return True, ""
-
-    extra_raw = os.environ.get("VIRALCUTTER_MCP_ALLOWED_ORIGINS", "")
-    if extra_raw:
-        allowed = [item.strip().lower() for item in extra_raw.split(",") if item.strip()]
-        if origin.lower() in allowed or origin_host in allowed:
-            return True, ""
 
     return False, f"Forbidden: Origin '{origin}' is not allowed"
