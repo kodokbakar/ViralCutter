@@ -45,3 +45,20 @@ def test_plugin_bundle_files_and_schema():
         "VIRALCUTTER_MCP_TOKEN",
     ):
         assert keyword in skill_md
+
+
+def test_mcp_entrypoint_version_writes_only_to_stderr():
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "viralcutter_mcp", "--version"],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert proc.stdout == ""
+    assert "viralcutter-mcp" in proc.stderr
