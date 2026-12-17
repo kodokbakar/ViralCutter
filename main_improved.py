@@ -290,6 +290,7 @@ def build_parser():
     parser.add_argument("--skip-prompts", action="store_true", help="Skip interactive prompts and use defaults/existing files")
     parser.add_argument("--transcribe-only", action="store_true", help="Stop cleanly after WhisperX transcription")
     parser.add_argument("--use-existing-segments", action="store_true", help="Reuse existing viral_segments.txt or viral_segments.json across all pipeline modes")
+    parser.add_argument("--force-recut", action="store_true", help="Force re-cutting segments even if cuts/ already exists")
     parser.add_argument("--video-quality", choices=["best", "1080p", "720p", "480p"], default="best", help="Video download quality")
     parser.add_argument("--skip-youtube-subs", action="store_true", help="Skip downloading YouTube subtitles")
     parser.add_argument("--translate-target", help="Target language code for subtitle translation (e.g. 'pt', 'en').")
@@ -507,7 +508,7 @@ def main():
              sys.exit(1)
 
     # Se não temos URL via CLI nem Project Path, pedimos agora
-    if not url and not project_path_arg:
+    if not url and not project_path_arg and not args.gdrive_file_id:
         if args.skip_prompts:
              print(i18n("No URL provided and skipping prompts. Trying to load latest project..."))
              # Fallthrough to project loading logic
@@ -516,9 +517,9 @@ def main():
             if user_input:
                 url = user_input
     
-    if not url and not input_video:
+    if not url and not input_video and not args.gdrive_file_id:
         # Usuário apertou Enter (Vazio) -> Tentar pegar último projeto
-        base_virals = "VIRALS"
+        base_virals = os.environ.get("VIRALCUTTER_OUTPUT_DIR", "").strip() or "VIRALS"
         if os.path.exists(base_virals):
             subdirs = [os.path.join(base_virals, d) for d in os.listdir(base_virals) if os.path.isdir(os.path.join(base_virals, d))]
             if subdirs:
@@ -773,16 +774,23 @@ def main():
                 sys.exit(1)
                 
             print(i18n("Starting download..."), flush=True)
+            output_root = os.environ.get("VIRALCUTTER_OUTPUT_DIR", "").strip() or "VIRALS"
             if args.gdrive_file_id:
                 download_result = download_video.download_from_gdrive_file_id(
                     args.gdrive_file_id,
                     file_name=args.gdrive_file_name,
+                    base_root=output_root,
                 )
             elif is_gdrive:
-                download_result = download_video.download_from_gdrive(url)
+                download_result = download_video.download_from_gdrive(url, base_root=output_root)
             else:
                 download_subs = not args.skip_youtube_subs
-                download_result = download_video.download(url, download_subs=download_subs, quality=args.video_quality)
+                download_result = download_video.download(
+                    url,
+                    base_root=output_root,
+                    download_subs=download_subs,
+                    quality=args.video_quality,
+                )
             
             if isinstance(download_result, tuple):
                 input_video, project_folder = download_result
@@ -1094,7 +1102,27 @@ def main():
             
             if os.path.exists(cuts_folder) and os.listdir(cuts_folder):
                 print(i18n("\nExisting cuts found in: {}").format(cuts_folder))
-                if args.skip_prompts:
+                seg_mtimes = [
+                    os.path.getmtime(os.path.join(project_folder, fname))
+                    for fname in ("viral_segments.txt", "viral_segments.json")
+                    if os.path.isfile(os.path.join(project_folder, fname))
+                ]
+                cut_mtimes = [
+                    os.path.getmtime(os.path.join(cuts_folder, f))
+                    for f in os.listdir(cuts_folder)
+                    if os.path.isfile(os.path.join(cuts_folder, f))
+                ]
+                segments_newer_than_cuts = bool(
+                    seg_mtimes and cut_mtimes and max(seg_mtimes) > min(cut_mtimes)
+                )
+
+                if getattr(args, "force_recut", False):
+                    print(i18n("Force re-cut enabled; regenerating cuts..."))
+                    cut_again_resp = "yes"
+                elif segments_newer_than_cuts:
+                    print(i18n("Viral segments updated since last cut; regenerating cuts..."))
+                    cut_again_resp = "yes"
+                elif args.skip_prompts:
                     cut_again_resp = 'no'
                 else:
                     cut_again_resp = input(i18n("Cuts already exist. Cut again? (yes/no) [default: no]: ")).strip().lower()

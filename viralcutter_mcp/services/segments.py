@@ -1,12 +1,19 @@
 """Segment normalization, alignment, B-roll snapping, and dual atomic persistence."""
 
 import json
+import math
 import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from viralcutter_mcp.security import ValidationError, resolve_project_dir
+from viralcutter_mcp.security import (
+    FORBIDDEN_FILENAMES,
+    SecurityError,
+    ValidationError,
+    resolve_project_dir,
+)
 from viralcutter_mcp.services.transcript import load_project_transcript_data
 
 _FLUFF_PREFIXES = (
@@ -25,26 +32,40 @@ def parse_time_ref(val: Any) -> float:
     if val is None or isinstance(val, bool):
         return 0.0
     if isinstance(val, (int, float)):
-        return max(0.0, float(val))
+        f_val = float(val)
+        if not math.isfinite(f_val):
+            raise ValidationError(f"Time value must be finite, got {val!r}")
+        return max(0.0, f_val)
 
     cleaned = str(val).strip("()s \t\r\n")
     if not cleaned:
         return 0.0
+    if cleaned.lower() in {"nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"}:
+        raise ValidationError(f"Time value must be finite, got {val!r}")
 
     if ":" in cleaned:
         parts = cleaned.split(":")
         try:
             if len(parts) == 3:
-                return max(0.0, round(float(parts[0]) * 3600.0 + float(parts[1]) * 60.0 + float(parts[2]), 3))
-            if len(parts) == 2:
-                return max(0.0, round(float(parts[0]) * 60.0 + float(parts[1]), 3))
+                res = float(parts[0]) * 3600.0 + float(parts[1]) * 60.0 + float(parts[2])
+            elif len(parts) == 2:
+                res = float(parts[0]) * 60.0 + float(parts[1])
+            else:
+                res = None
+            if res is not None:
+                if not math.isfinite(res):
+                    raise ValidationError(f"Time value must be finite, got {val!r}")
+                return max(0.0, round(res, 3))
         except (TypeError, ValueError):
             pass
 
     match = re.search(r"(\d+(?:\.\d+)?)", cleaned)
     if match:
         try:
-            return max(0.0, float(match.group(1)))
+            res = float(match.group(1))
+            if not math.isfinite(res):
+                raise ValidationError(f"Time value must be finite, got {val!r}")
+            return max(0.0, res)
         except (TypeError, ValueError):
             pass
     return 0.0
@@ -81,7 +102,10 @@ def _normalize_score_and_rubric(
     raw_score: Any, raw_rubric: Any, reasoning: str
 ) -> Tuple[int, Dict[str, Any]]:
     try:
-        score_int = max(1, min(100, int(round(float(raw_score)))))
+        parsed_score = float(raw_score)
+        if not math.isfinite(parsed_score):
+            raise ValidationError(f"Segment score must be finite, got {raw_score!r}")
+        score_int = max(0, min(100, int(round(parsed_score))))
     except (TypeError, ValueError):
         score_int = 85
 
@@ -243,14 +267,53 @@ def _align_raw_ref_segment(
     return round(final_start, 3), round(final_end, 3)
 
 
+def _sanitize_broll_items(raw_broll: Any, proj_dir: Path) -> Any:
+    if not isinstance(raw_broll, list):
+        return raw_broll
+    broll_cache = (proj_dir / "broll_cache").resolve()
+    sanitized: List[Any] = []
+    for item in raw_broll:
+        if not isinstance(item, dict):
+            sanitized.append(item)
+            continue
+        item_copy = dict(item)
+        vp = item_copy.get("video_path")
+        if vp is not None:
+            if not isinstance(vp, str) or "\0" in vp:
+                raise ValidationError("Invalid broll_items[*].video_path")
+            vp_str = vp.strip()
+            if not vp_str:
+                item_copy.pop("video_path", None)
+            else:
+                cand = Path(vp_str)
+                try:
+                    resolved = (broll_cache / cand).resolve() if not cand.is_absolute() else cand.resolve()
+                except OSError as exc:
+                    raise ValidationError(f"Invalid broll_items[*].video_path: {exc}") from exc
+                if broll_cache not in resolved.parents or resolved.name.lower() in FORBIDDEN_FILENAMES:
+                    raise SecurityError(
+                        "broll_items[*].video_path must reside inside the project's broll_cache/ directory"
+                    )
+                item_copy["video_path"] = str(resolved)
+        sanitized.append(item_copy)
+    return sanitized
+
+
 def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
-    tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    tmp_path: Optional[Path] = None
     try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.tmp.",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
             json.dump(data, f, ensure_ascii=False, indent=4)
         os.replace(tmp_path, path)
     finally:
-        if tmp_path.exists():
+        if tmp_path is not None and tmp_path.exists():
             try:
                 tmp_path.unlink()
             except OSError:
@@ -268,6 +331,18 @@ def save_viral_segments(
     proj_dir = resolve_project_dir(project_name, must_exist=True)
     if not isinstance(segments, list) or len(segments) == 0:
         raise ValidationError("'segments' must be a non-empty list of segment objects")
+
+    try:
+        min_dur_f = float(min_duration)
+        max_dur_f = float(max_duration)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("min_duration and max_duration must be numeric") from exc
+    if not (math.isfinite(min_dur_f) and math.isfinite(max_dur_f)):
+        raise ValidationError("min_duration and max_duration must be finite numbers")
+    if min_dur_f <= 0 or max_dur_f <= 0 or min_dur_f > max_dur_f:
+        raise ValidationError(
+            f"Invalid duration bounds: min_duration ({min_dur_f}) must be > 0 and <= max_duration ({max_dur_f})"
+        )
 
     transcript_segments: List[Dict[str, Any]] = []
     words: List[Dict[str, Any]] = []
@@ -295,7 +370,12 @@ def save_viral_segments(
             or ""
         ).strip()
 
-        raw_score = seg.get("score") or seg.get("virality_score") or 85
+        if "score" in seg and seg["score"] is not None:
+            raw_score = seg["score"]
+        elif "virality_score" in seg and seg["virality_score"] is not None:
+            raw_score = seg["virality_score"]
+        else:
+            raw_score = 85
         score_val, rubric_dict = _normalize_score_and_rubric(raw_score, seg.get("rubric"), reasoning)
 
         # Detect smart-clipping narrative structure or explicit splice list
@@ -384,7 +464,8 @@ def save_viral_segments(
                 )
             dur_f = float(round(end_f - start_f, 3))
 
-        broll_items = _snap_broll(seg.get("broll_items"), words, start_f, end_f, slices=slices)
+        sanitized_broll = _sanitize_broll_items(seg.get("broll_items"), proj_dir)
+        broll_items = _snap_broll(sanitized_broll, words, start_f, end_f, slices=slices)
 
         out_seg: Dict[str, Any] = {
             "order": idx + 1,

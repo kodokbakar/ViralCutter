@@ -32,6 +32,20 @@ def _read_project_segments_resource(project_name: str) -> str:
     raise FileNotFoundError(f"No viral_segments.json or viral_segments.txt found in '{proj_dir.name}'")
 
 
+def _read_project_transcript_resource(project_name: str) -> str:
+    res = transcript.read_transcript(project_name=project_name, format="tagged")
+    text = res.get("text", "")
+    if res.get("has_more"):
+        total_chunks = res.get("total_chunks", 1)
+        total_chars = res.get("total_chars", len(text))
+        text += (
+            f"\n\n[TRUNCATED: showing chunk 0 of {total_chunks} ({total_chars} total chars). "
+            f"Call read_transcript(project_name={project_name!r}, format='tagged', "
+            f"chunk_index=1..{total_chunks - 1}) to read remaining chunks.]"
+        )
+    return text
+
+
 def _prompt_podcast(
     project_name: str,
     num_segments: str = "3",
@@ -265,7 +279,10 @@ def build_registry() -> Registry:
     reg.register_tool(
         ToolDef(
             name="read_transcript",
-            description="Read project transcript in tagged (XXs) chunks with 10% overlap, word-level JSON, segments, or SRT.",
+            description=(
+                "Read project transcript in tagged (XXs) chunks with 10% overlap, or bounded/filtered "
+                "word-level JSON, segments, or SRT (supports start_time/end_time and offset/limit pagination)."
+            ),
             input_schema={
                 "type": "object",
                 "additionalProperties": False,
@@ -276,6 +293,10 @@ def build_registry() -> Registry:
                     "chunk_index": {"type": "integer", "minimum": 0},
                     "chunk_size": {"type": "integer", "minimum": 50},
                     "tag_interval": {"type": "number", "minimum": 1},
+                    "start_time": {"type": "number", "minimum": 0},
+                    "end_time": {"type": "number", "minimum": 0},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 2000},
                 },
             },
             handler=transcript.read_transcript,
@@ -580,11 +601,13 @@ def build_registry() -> Registry:
         ResourceTemplateDef(
             uri_template="viralcutter://projects/{project_name}/transcript",
             name="Project Transcript",
-            description="Tagged (XXs) transcript for a ViralCutter project.",
+            description=(
+                "Tagged (XXs) transcript for a ViralCutter project "
+                "(returns chunk 0 with a truncation notice if total length exceeds 20,000 chars; "
+                "use read_transcript with chunk_index for remaining chunks)."
+            ),
             mime_type="text/plain",
-            handler=lambda project_name: transcript.read_transcript(
-                project_name=project_name, format="tagged"
-            )["text"],
+            handler=_read_project_transcript_resource,
         )
     )
     reg.register_resource_template(

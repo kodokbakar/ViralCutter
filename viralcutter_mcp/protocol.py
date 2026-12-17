@@ -3,7 +3,8 @@
 import asyncio
 import inspect
 import json
-from typing import Any, Dict, List, Optional
+import math
+from typing import Any, Dict, List, Optional, Tuple
 
 from viralcutter_mcp import PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, __version__
 from viralcutter_mcp.registry import Registry, validate_schema
@@ -14,6 +15,9 @@ INVALID_REQUEST = -32600
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
+RESOURCE_NOT_FOUND = -32002
+
+MAX_BATCH_SIZE = 50
 
 VALID_LOG_LEVELS = {
     "debug",
@@ -27,6 +31,39 @@ VALID_LOG_LEVELS = {
 }
 
 
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"Invalid non-standard JSON constant: {value}")
+
+
+def parse_json_strict(raw_text: str) -> Any:
+    """Parse JSON text while rejecting non-standard NaN/Infinity constants."""
+    return json.loads(raw_text, parse_constant=_reject_json_constant)
+
+
+def _contains_non_finite_float(obj: Any) -> bool:
+    if isinstance(obj, float):
+        return not math.isfinite(obj)
+    if isinstance(obj, dict):
+        return any(_contains_non_finite_float(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_non_finite_float(item) for item in obj)
+    return False
+
+
+def _redact_structure(obj: Any) -> Any:
+    """Recursively redact sensitive strings inside structured JSON payloads."""
+    if isinstance(obj, str):
+        return redact_sensitive_text(obj)
+    if isinstance(obj, dict):
+        return {
+            (redact_sensitive_text(k) if isinstance(k, str) else k): _redact_structure(v)
+            for k, v in obj.items()
+        }
+    if isinstance(obj, (list, tuple)):
+        return [_redact_structure(item) for item in obj]
+    return obj
+
+
 def make_success_response(req_id: Any, result: Any) -> Dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
@@ -36,21 +73,23 @@ def make_error_response(
 ) -> Dict[str, Any]:
     err: Dict[str, Any] = {"code": code, "message": redact_sensitive_text(message)}
     if data is not None:
-        err["data"] = data
+        err["data"] = _redact_structure(data)
     return {"jsonrpc": "2.0", "id": req_id, "error": err}
 
 
 def format_tool_result(data: Any, is_error: bool = False) -> Dict[str, Any]:
     """Format a tool execution outcome into MCP CallToolResult."""
     if isinstance(data, dict):
-        structured = data
-        text = json.dumps(data, ensure_ascii=False, indent=2)
+        structured = _redact_structure(data)
+        text = json.dumps(structured, ensure_ascii=False, indent=2)
     elif isinstance(data, list):
-        structured = {"items": data}
-        text = json.dumps(data, ensure_ascii=False, indent=2)
+        redacted_list = _redact_structure(data)
+        structured = {"items": redacted_list}
+        text = json.dumps(redacted_list, ensure_ascii=False, indent=2)
     else:
-        structured = {"result": data}
-        text = str(data)
+        redacted_val = _redact_structure(data)
+        structured = {"result": redacted_val}
+        text = redact_sensitive_text(str(redacted_val))
     text = redact_sensitive_text(text)
     return {
         "content": [{"type": "text", "text": text}],
@@ -91,10 +130,17 @@ class _JSONRPCError(Exception):
 class MCPProtocolHandler:
     """Stateless JSON-RPC 2.0 + MCP request dispatcher backed by a Registry."""
 
-    def __init__(self, registry: Registry, server_name: str = "viralcutter-mcp") -> None:
+    def __init__(
+        self,
+        registry: Registry,
+        server_name: str = "viralcutter-mcp",
+        max_batch_size: int = MAX_BATCH_SIZE,
+    ) -> None:
         self.registry = registry
         self.server_name = server_name
         self.log_level = "info"
+        self.max_batch_size = int(max_batch_size)
+        self._session_log_levels: Dict[str, str] = {}
 
     def handle_message_sync(
         self, payload: Any, context: Optional[Dict[str, Any]] = None
@@ -103,6 +149,12 @@ class MCPProtocolHandler:
         if isinstance(payload, list):
             if len(payload) == 0:
                 return make_error_response(None, INVALID_REQUEST, "Empty batch array is invalid")
+            if len(payload) > self.max_batch_size:
+                return make_error_response(
+                    None,
+                    INVALID_REQUEST,
+                    f"Batch size exceeds maximum of {self.max_batch_size}",
+                )
             results: List[Dict[str, Any]] = []
             for item in payload:
                 resp = self._handle_single_sync(item, ctx)
@@ -118,6 +170,12 @@ class MCPProtocolHandler:
         if isinstance(payload, list):
             if len(payload) == 0:
                 return make_error_response(None, INVALID_REQUEST, "Empty batch array is invalid")
+            if len(payload) > self.max_batch_size:
+                return make_error_response(
+                    None,
+                    INVALID_REQUEST,
+                    f"Batch size exceeds maximum of {self.max_batch_size}",
+                )
             results: List[Dict[str, Any]] = []
             for item in payload:
                 resp = await self._handle_single_async(item, ctx)
@@ -128,12 +186,33 @@ class MCPProtocolHandler:
 
     def _validate_request_envelope(
         self, req: Any
-    ) -> tuple[bool, Any, Optional[Dict[str, Any]], str, Dict[str, Any]]:
+    ) -> Tuple[bool, Any, Optional[Dict[str, Any]], str, Dict[str, Any]]:
         if not isinstance(req, dict):
             return False, None, make_error_response(None, INVALID_REQUEST, "Request must be a JSON object"), "", {}
 
         req_id = req.get("id")
         is_notification = "id" not in req
+
+        if not is_notification:
+            valid_id = (
+                not isinstance(req_id, bool)
+                and (req_id is None or isinstance(req_id, (str, int, float)))
+                and not (isinstance(req_id, float) and not math.isfinite(req_id))
+            )
+            if not valid_id:
+                return (
+                    False,
+                    None,
+                    make_error_response(None, INVALID_REQUEST, "Invalid 'id' type; expected string, number, or null"),
+                    "",
+                    {},
+                )
+
+        if _contains_non_finite_float(req):
+            err = None if is_notification else make_error_response(
+                req_id, INVALID_REQUEST, "Non-finite numeric values (NaN/Infinity) are not valid JSON"
+            )
+            return False, req_id, err, "", {}
 
         if req.get("jsonrpc") != "2.0":
             err = None if is_notification else make_error_response(req_id, INVALID_REQUEST, "Invalid jsonrpc version; expected '2.0'")
@@ -152,6 +231,14 @@ class MCPProtocolHandler:
             return False, req_id, err, "", {}
 
         if method.startswith("notifications/"):
+            if not is_notification:
+                return (
+                    False,
+                    req_id,
+                    make_error_response(req_id, INVALID_REQUEST, "Notifications must not include an 'id'"),
+                    "",
+                    {},
+                )
             return False, req_id, None, "", {}
 
         return True, req_id, None, method, params
@@ -186,9 +273,17 @@ class MCPProtocolHandler:
             return None if is_notification else make_error_response(req_id, INTERNAL_ERROR, f"Internal error: {exc}")
         return None if is_notification else make_success_response(req_id, result)
 
-    def _handle_meta_method(self, method: str, params: Dict[str, Any]) -> tuple[bool, Any]:
+    def _handle_meta_method(
+        self, method: str, params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
+    ) -> Tuple[bool, Any]:
         if method == "initialize":
-            client_proto = str(params.get("protocolVersion") or PROTOCOL_VERSION)
+            raw_proto = params.get("protocolVersion")
+            if not isinstance(raw_proto, str) or not raw_proto.strip():
+                raise _JSONRPCError(
+                    INVALID_PARAMS,
+                    "Missing required 'protocolVersion' in initialize params",
+                )
+            client_proto = raw_proto.strip()
             negotiated = (
                 client_proto if client_proto in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
             )
@@ -219,7 +314,11 @@ class MCPProtocolHandler:
                     INVALID_PARAMS,
                     f"Invalid log level '{level}'. Must be one of {sorted(VALID_LOG_LEVELS)}",
                 )
-            self.log_level = level
+            sid = (ctx or {}).get("session_id")
+            if sid:
+                self._session_log_levels[str(sid)] = level
+            else:
+                self.log_level = level
             return True, {}
         if method == "tools/list":
             return True, {"tools": self.registry.list_tools()}
@@ -233,7 +332,7 @@ class MCPProtocolHandler:
 
     def _prepare_tool_call(
         self, params: Dict[str, Any], ctx: Dict[str, Any]
-    ) -> tuple[Any, Dict[str, Any]]:
+    ) -> Tuple[Any, Dict[str, Any]]:
         name = params.get("name")
         if not isinstance(name, str) or not name:
             raise _JSONRPCError(INVALID_PARAMS, "Missing tool 'name'")
@@ -255,21 +354,29 @@ class MCPProtocolHandler:
         return tool.handler, call_kwargs
 
     def _prepare_resource_read(
-        self, params: Dict[str, Any]
-    ) -> tuple[str, str, Any, Dict[str, Any], bool]:
+        self, params: Dict[str, Any], ctx: Optional[Dict[str, Any]] = None
+    ) -> Tuple[str, str, Any, Dict[str, Any], bool]:
         uri = params.get("uri")
         if not isinstance(uri, str) or not uri:
             raise _JSONRPCError(INVALID_PARAMS, "Missing resource 'uri'")
         res = self.registry.resources.get(uri)
         if res is not None:
-            return uri, res.mime_type, res.handler, {}, False
+            kwargs: Dict[str, Any] = {}
+            sig = inspect.signature(res.handler)
+            if "transport_mode" in sig.parameters:
+                kwargs["transport_mode"] = (ctx or {}).get("transport_mode", "stdio")
+            return uri, res.mime_type, res.handler, kwargs, False
         matched = self.registry.match_resource_template(uri)
         if matched is not None:
             tmpl, tmpl_params = matched
-            return uri, tmpl.mime_type, tmpl.handler, tmpl_params, True
-        raise _JSONRPCError(INVALID_PARAMS, f"Resource not found: '{uri}'")
+            kwargs = dict(tmpl_params)
+            sig = inspect.signature(tmpl.handler)
+            if "transport_mode" in sig.parameters:
+                kwargs["transport_mode"] = (ctx or {}).get("transport_mode", "stdio")
+            return uri, tmpl.mime_type, tmpl.handler, kwargs, True
+        raise _JSONRPCError(RESOURCE_NOT_FOUND, f"Resource not found: '{uri}'")
 
-    def _prepare_prompt_get(self, params: Dict[str, Any]) -> tuple[str, Any, Dict[str, Any]]:
+    def _prepare_prompt_get(self, params: Dict[str, Any]) -> Tuple[str, Any, Dict[str, Any]]:
         name = params.get("name")
         if not isinstance(name, str) or not name:
             raise _JSONRPCError(INVALID_PARAMS, "Missing prompt 'name'")
@@ -290,7 +397,7 @@ class MCPProtocolHandler:
     def _dispatch_method_sync(
         self, method: str, params: Dict[str, Any], ctx: Dict[str, Any]
     ) -> Any:
-        handled, meta_res = self._handle_meta_method(method, params)
+        handled, meta_res = self._handle_meta_method(method, params, ctx)
         if handled:
             return meta_res
 
@@ -306,22 +413,24 @@ class MCPProtocolHandler:
                 )
 
         if method == "resources/read":
-            uri, mime_type, handler, kwargs, is_tmpl = self._prepare_resource_read(params)
+            uri, mime_type, handler, kwargs, _is_tmpl = self._prepare_resource_read(params, ctx)
             try:
                 content = _invoke_callable_sync(handler, **kwargs)
             except FileNotFoundError as exc:
-                if is_tmpl:
-                    raise _JSONRPCError(INVALID_PARAMS, str(exc))
-                raise _JSONRPCError(INTERNAL_ERROR, f"Failed to read resource '{uri}': {exc}")
+                raise _JSONRPCError(RESOURCE_NOT_FOUND, str(exc))
+            except (ValueError, PermissionError) as exc:
+                raise _JSONRPCError(INVALID_PARAMS, str(exc))
             except Exception as exc:
                 raise _JSONRPCError(INTERNAL_ERROR, f"Failed to read resource '{uri}': {exc}")
-            text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, indent=2)
+            text = content if isinstance(content, str) else json.dumps(_redact_structure(content), ensure_ascii=False, indent=2)
             return {"contents": [{"uri": uri, "mimeType": mime_type, "text": redact_sensitive_text(text)}]}
 
         if method == "prompts/get":
             name, handler, arguments = self._prepare_prompt_get(params)
             try:
                 return _invoke_callable_sync(handler, **arguments)
+            except (ValueError, KeyError, TypeError) as exc:
+                raise _JSONRPCError(INVALID_PARAMS, str(exc))
             except Exception as exc:
                 raise _JSONRPCError(INTERNAL_ERROR, f"Failed to render prompt '{name}': {exc}")
 
@@ -330,7 +439,7 @@ class MCPProtocolHandler:
     async def _dispatch_method_async(
         self, method: str, params: Dict[str, Any], ctx: Dict[str, Any]
     ) -> Any:
-        handled, meta_res = self._handle_meta_method(method, params)
+        handled, meta_res = self._handle_meta_method(method, params, ctx)
         if handled:
             return meta_res
 
@@ -346,22 +455,24 @@ class MCPProtocolHandler:
                 )
 
         if method == "resources/read":
-            uri, mime_type, handler, kwargs, is_tmpl = self._prepare_resource_read(params)
+            uri, mime_type, handler, kwargs, _is_tmpl = self._prepare_resource_read(params, ctx)
             try:
                 content = await _invoke_callable_async(handler, **kwargs)
             except FileNotFoundError as exc:
-                if is_tmpl:
-                    raise _JSONRPCError(INVALID_PARAMS, str(exc))
-                raise _JSONRPCError(INTERNAL_ERROR, f"Failed to read resource '{uri}': {exc}")
+                raise _JSONRPCError(RESOURCE_NOT_FOUND, str(exc))
+            except (ValueError, PermissionError) as exc:
+                raise _JSONRPCError(INVALID_PARAMS, str(exc))
             except Exception as exc:
                 raise _JSONRPCError(INTERNAL_ERROR, f"Failed to read resource '{uri}': {exc}")
-            text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, indent=2)
+            text = content if isinstance(content, str) else json.dumps(_redact_structure(content), ensure_ascii=False, indent=2)
             return {"contents": [{"uri": uri, "mimeType": mime_type, "text": redact_sensitive_text(text)}]}
 
         if method == "prompts/get":
             name, handler, arguments = self._prepare_prompt_get(params)
             try:
                 return await _invoke_callable_async(handler, **arguments)
+            except (ValueError, KeyError, TypeError) as exc:
+                raise _JSONRPCError(INVALID_PARAMS, str(exc))
             except Exception as exc:
                 raise _JSONRPCError(INTERNAL_ERROR, f"Failed to render prompt '{name}': {exc}")
 

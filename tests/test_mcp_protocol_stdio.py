@@ -300,3 +300,138 @@ def test_stdio_subprocess_e2e_both_entrypoints_pure_json(tmp_path, entrypoint_ar
     assert len(parsed[3]["result"]["prompts"]) == 3
     assert parsed[4]["result"]["isError"] is False
     assert parsed[4]["result"]["structuredContent"]["status"] == "ok"
+
+
+def test_protocol_structured_content_redaction_and_jsonrpc_edge_cases(tmp_path, monkeypatch):
+    import io
+    from viralcutter_mcp.protocol import RESOURCE_NOT_FOUND, format_tool_result
+    from viralcutter_mcp.transports.stdio import StdioTransport
+
+    monkeypatch.setenv("VIRALCUTTER_MCP_TOKEN", "top-secret-mcp-tok-999")
+    monkeypatch.setenv("VIRALCUTTER_OUTPUT_DIR", str(tmp_path))
+
+    # 1. Recursive redaction inside structuredContent (non-error dict/list/nested)
+    payload = {
+        "active_job": {"error": "failed with --api-key mysecret123 and AIzaSyFakeKey123456"},
+        "logs": [
+            {"message": "Authorization: Bearer bearer_tok_xyz", "extra": "sk-proj1234567890abcd"},
+            "top-secret-mcp-tok-999",
+        ],
+    }
+    res = format_tool_result(payload, is_error=False)
+    sc_str = json.dumps(res["structuredContent"])
+    for secret in ("mysecret123", "AIzaSyFakeKey123456", "bearer_tok_xyz", "sk-proj1234567890abcd", "top-secret-mcp-tok-999"):
+        assert secret not in sc_str
+        assert secret not in res["content"][0]["text"]
+
+    server = create_default_server()
+
+    # 2. notifications/* with an "id" must NOT be silently swallowed
+    notif_with_id = json.loads(
+        server.handle_raw_message_sync(
+            json.dumps({"jsonrpc": "2.0", "id": 77, "method": "notifications/initialized"})
+        )
+    )
+    assert notif_with_id["id"] == 77
+    assert notif_with_id["error"]["code"] == INVALID_REQUEST
+
+    # 3. Invalid "id" types (bool, dict, list) -> INVALID_REQUEST
+    for bad_id in (True, {"k": "v"}, [1, 2]):
+        err = json.loads(
+            server.handle_raw_message_sync(
+                json.dumps({"jsonrpc": "2.0", "id": bad_id, "method": "ping"})
+            )
+        )
+        assert err["error"]["code"] == INVALID_REQUEST
+
+    # 4. initialize missing protocolVersion -> INVALID_PARAMS
+    init_err = json.loads(
+        server.handle_raw_message_sync(
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}})
+        )
+    )
+    assert init_err["error"]["code"] == INVALID_PARAMS
+
+    # 5. resources/read unknown URI or FileNotFoundError -> -32002 (RESOURCE_NOT_FOUND)
+    res_nf = json.loads(
+        server.handle_raw_message_sync(
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "viralcutter://nope"}})
+        )
+    )
+    assert res_nf["error"]["code"] == RESOURCE_NOT_FOUND
+
+    res_proj_nf = json.loads(
+        server.handle_raw_message_sync(
+            json.dumps({"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "viralcutter://projects/missing_proj/segments"}})
+        )
+    )
+    assert res_proj_nf["error"]["code"] == RESOURCE_NOT_FOUND
+
+    # 6. NaN/Infinity rejected by StdioTransport
+    in_stream = io.BytesIO(b'{"jsonrpc":"2.0","id":5,"method":"ping","params":{"x":NaN}}\n')
+    out_stream = io.BytesIO()
+    StdioTransport(server=server, input_stream=in_stream, output_stream=out_stream).run()
+    nan_resp = json.loads(out_stream.getvalue().decode("utf-8").strip())
+    assert nan_resp["error"]["code"] == PARSE_ERROR
+
+    # 7. Transcript resource includes truncation notice when > 20,000 chars
+    proj_dir = tmp_path / "long_proj"
+    proj_dir.mkdir()
+    segs = [
+        {"start": float(i), "end": float(i + 1), "text": f"word_{i} " + ("x" * 120)}
+        for i in range(250)
+    ]
+    (proj_dir / "input.json").write_text(json.dumps({"segments": segs, "language": "en"}), encoding="utf-8")
+    tr_resp = json.loads(
+        server.handle_raw_message_sync(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "resources/read",
+                    "params": {"uri": "viralcutter://projects/long_proj/transcript"},
+                }
+            )
+        )
+    )
+    tr_text = tr_resp["result"]["contents"][0]["text"]
+    assert "[TRUNCATED:" in tr_text
+
+
+def test_stdio_partial_write_loop_and_launcher_validation(tmp_path, monkeypatch):
+    import io
+    from scripts.launch_mcp import resolve_python_executable
+    from viralcutter_mcp.transports.stdio import StdioTransport
+
+    class _PartialWriteStream:
+        def __init__(self) -> None:
+            self.buf = bytearray()
+            self.write_calls = 0
+
+        def write(self, b) -> int:
+            self.write_calls += 1
+            chunk = bytes(b)[:5]
+            self.buf.extend(chunk)
+            return len(chunk)
+
+        def flush(self) -> None:
+            pass
+
+    server = create_default_server()
+    in_stream = io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n')
+    out_stream = _PartialWriteStream()
+    StdioTransport(server=server, input_stream=in_stream, output_stream=out_stream).run()
+
+    assert out_stream.write_calls > 10
+    parsed = json.loads(out_stream.buf.decode("utf-8").strip())
+    assert len(parsed["result"]["tools"]) == 22
+
+    # VIRALCUTTER_PYTHON pointing to a directory must NOT be selected
+    bad_dir = tmp_path / "not_a_file"
+    bad_dir.mkdir()
+    monkeypatch.setenv("VIRALCUTTER_PYTHON", str(bad_dir))
+    fake_root = tmp_path / "repo"
+    venv_py = fake_root / ".venv" / ("Scripts" if os.name == "nt" else "bin") / ("python.exe" if os.name == "nt" else "python")
+    venv_py.parent.mkdir(parents=True)
+    venv_py.write_text("", encoding="utf-8")
+    assert resolve_python_executable(fake_root) == str(venv_py)

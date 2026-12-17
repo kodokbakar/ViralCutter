@@ -93,7 +93,8 @@ def test_job_run_request_cli_mapping():
     assert cmd[cmd.index("--watermark-text") + 1] == "ViralCutter"
 
 
-def test_job_manager_single_lock():
+def test_job_manager_single_lock(monkeypatch):
+    monkeypatch.setenv("VIRALCUTTER_ALLOW_CUSTOM_CMD", "1")
     # Start long-running mock process
     req = JobRunRequest(
         custom_cmd=[sys.executable, "-c", "import time; time.sleep(2)"]
@@ -114,7 +115,8 @@ def test_job_manager_single_lock():
     assert job_manager.is_running() is False
 
 
-def test_fastapi_api_lifecycle():
+def test_fastapi_api_lifecycle(monkeypatch):
+    monkeypatch.setenv("VIRALCUTTER_ALLOW_CUSTOM_CMD", "1")
     client = TestClient(app)
 
     # 1. Health check
@@ -180,7 +182,8 @@ def test_fastapi_api_lifecycle():
     assert res_status.json()["percent"] == 100
 
 
-def test_fastapi_cancel_job():
+def test_fastapi_cancel_job(monkeypatch):
+    monkeypatch.setenv("VIRALCUTTER_ALLOW_CUSTOM_CMD", "1")
     client = TestClient(app)
 
     mock_script = "import time; time.sleep(5)"
@@ -331,7 +334,8 @@ def test_temp_files_lifecycle():
     assert not os.path.exists(subtitle_file)
 
 
-def test_early_cancel_before_spawn_cleans_state():
+def test_early_cancel_before_spawn_cleans_state(monkeypatch):
+    monkeypatch.setenv("VIRALCUTTER_ALLOW_CUSTOM_CMD", "1")
     req = JobRunRequest(
         custom_cmd=[sys.executable, "-c", "import time; time.sleep(10)"]
     )
@@ -352,7 +356,8 @@ def test_early_cancel_before_spawn_cleans_state():
     assert job_manager.cancel_job_sync(job2.job_id) is True
 
 
-def test_early_cancel_race_condition_never_spawns_process():
+def test_early_cancel_race_condition_never_spawns_process(monkeypatch):
+    monkeypatch.setenv("VIRALCUTTER_ALLOW_CUSTOM_CMD", "1")
     req = JobRunRequest(
         custom_cmd=[sys.executable, "-c", "import time; time.sleep(10)"]
     )
@@ -368,7 +373,8 @@ def test_early_cancel_race_condition_never_spawns_process():
 
 
 @pytest.mark.anyio
-async def test_cancel_non_blocking_fastapi_event_loop():
+async def test_cancel_non_blocking_fastapi_event_loop(monkeypatch):
+    monkeypatch.setenv("VIRALCUTTER_ALLOW_CUSTOM_CMD", "1")
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         # Start a mock job that takes time

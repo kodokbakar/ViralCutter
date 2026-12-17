@@ -1,6 +1,7 @@
 """Transcript reading, analysis guides, gaming signal analysis, and template catalogs (stdlib-safe)."""
 
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -18,6 +19,29 @@ def _srt_time_to_seconds(t_str: str) -> float:
         m, s = parts
         return int(m) * 60 + float(s)
     return float(parts[0] or 0.0)
+
+
+def _parse_srt_blocks(srt_content: str) -> List[Dict[str, Any]]:
+    normalized = srt_content.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        return []
+    ts_re = re.compile(r"(\d{2}:\d{2}:\d{2}[,\.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,\.]\d{3})")
+    cues: List[Dict[str, Any]] = []
+    for block in re.split(r"\n\s*\n", normalized):
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        for i, ln in enumerate(lines):
+            m = ts_re.search(ln)
+            if m:
+                body = " ".join(lines[i + 1 :]).strip()
+                cues.append(
+                    {
+                        "start": _srt_time_to_seconds(m.group(1)),
+                        "end": _srt_time_to_seconds(m.group(2)),
+                        "text": body,
+                    }
+                )
+                break
+    return cues
 
 
 def _seconds_to_srt_time(seconds: float) -> str:
@@ -113,19 +137,8 @@ def load_project_transcript_data(proj_dir: Path) -> Tuple[List[Dict[str, Any]], 
     if not segments:
         input_srt = proj_dir / "input.srt"
         if input_srt.is_file():
-            srt_content = input_srt.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
-            pattern = re.compile(
-                r"(?:\d+\n)?(\d{2}:\d{2}:\d{2}[,\.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,\.]\d{3})[^\n]*\n((?:(?!\n\n).)*)",
-                re.DOTALL,
-            )
-            for start_s, end_s, body in pattern.findall(srt_content):
-                segments.append(
-                    {
-                        "start": _srt_time_to_seconds(start_s),
-                        "end": _srt_time_to_seconds(end_s),
-                        "text": body.replace("\n", " ").strip(),
-                    }
-                )
+            srt_content = input_srt.read_text(encoding="utf-8-sig")
+            segments.extend(_parse_srt_blocks(srt_content))
 
     if not segments:
         raise FileNotFoundError(
@@ -206,12 +219,35 @@ def chunk_text_with_overlap(content: str, chunk_size: int = 20000) -> List[str]:
     return chunks
 
 
+def _filter_by_time_window(
+    items: List[Dict[str, Any]],
+    start_time: Optional[float],
+    end_time: Optional[float],
+) -> List[Dict[str, Any]]:
+    if start_time is None and end_time is None:
+        return items
+    filtered: List[Dict[str, Any]] = []
+    for item in items:
+        s = float(item.get("start", 0.0))
+        e = float(item.get("end", s))
+        if start_time is not None and e < start_time:
+            continue
+        if end_time is not None and s > end_time:
+            continue
+        filtered.append(item)
+    return filtered
+
+
 def read_transcript(
     project_name: str,
     format: str = "tagged",
     chunk_index: Optional[int] = None,
     chunk_size: int = 20000,
     tag_interval: float = 12.0,
+    start_time: Optional[float] = None,
+    end_time: Optional[float] = None,
+    offset: int = 0,
+    limit: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Read project transcript in tagged (XXs), words, segments, or srt format."""
     proj_dir = resolve_project_dir(project_name, must_exist=True)
@@ -219,36 +255,96 @@ def read_transcript(
     if fmt not in {"tagged", "words", "segments", "srt"}:
         raise ValidationError(f"Unsupported transcript format '{format}'. Must be tagged, words, segments, or srt")
 
+    start_f: Optional[float] = None
+    end_f: Optional[float] = None
+    if start_time is not None:
+        start_f = float(start_time)
+        if not math.isfinite(start_f) or start_f < 0.0:
+            raise ValidationError("start_time must be a finite number >= 0")
+    if end_time is not None:
+        end_f = float(end_time)
+        if not math.isfinite(end_f) or end_f < 0.0:
+            raise ValidationError("end_time must be a finite number >= 0")
+    if start_f is not None and end_f is not None and end_f < start_f:
+        raise ValidationError(f"end_time ({end_f}) must be >= start_time ({start_f})")
+
+    offset_val = int(offset)
+    if offset_val < 0:
+        raise ValidationError("offset must be >= 0")
+    if limit is not None and int(limit) < 1:
+        raise ValidationError("limit must be >= 1")
+
     segments, words, language = load_project_transcript_data(proj_dir)
     duration_seconds = round(max((float(s.get("end", 0.0)) for s in segments), default=0.0), 3)
 
     if fmt == "words":
+        filtered_words = _filter_by_time_window(words, start_f, end_f)
+        eff_limit = 500 if limit is None else min(2000, int(limit))
+        sliced = filtered_words[offset_val : offset_val + eff_limit]
+        total_count = len(filtered_words)
+        has_more = (offset_val + len(sliced)) < total_count
         return {
             "project_name": proj_dir.name,
             "format": "words",
             "language": language,
             "duration_seconds": duration_seconds,
-            "count": len(words),
-            "words": words,
+            "total_count": total_count,
+            "offset": offset_val,
+            "limit": eff_limit,
+            "count": len(sliced),
+            "has_more": has_more,
+            "next_offset": (offset_val + len(sliced)) if has_more else None,
+            "words": sliced,
         }
 
     if fmt == "segments":
+        filtered_segs = _filter_by_time_window(segments, start_f, end_f)
+        eff_limit = 200 if limit is None else min(1000, int(limit))
+        sliced = filtered_segs[offset_val : offset_val + eff_limit]
+        total_count = len(filtered_segs)
+        has_more = (offset_val + len(sliced)) < total_count
         return {
             "project_name": proj_dir.name,
             "format": "segments",
             "language": language,
             "duration_seconds": duration_seconds,
-            "count": len(segments),
-            "segments": segments,
+            "total_count": total_count,
+            "offset": offset_val,
+            "limit": eff_limit,
+            "count": len(sliced),
+            "has_more": has_more,
+            "next_offset": (offset_val + len(sliced)) if has_more else None,
+            "segments": sliced,
         }
 
     if fmt == "srt":
         input_srt = proj_dir / "input.srt"
+        raw_srt_text: Optional[str] = None
         if input_srt.is_file():
-            srt_text = input_srt.read_text(encoding="utf-8-sig")
+            raw_srt_text = input_srt.read_text(encoding="utf-8-sig")
+            srt_cues = _parse_srt_blocks(raw_srt_text) or segments
+        else:
+            srt_cues = segments
+
+        filtered_cues = _filter_by_time_window(srt_cues, start_f, end_f)
+        eff_limit = 200 if limit is None else min(2000, int(limit))
+        sliced = filtered_cues[offset_val : offset_val + eff_limit]
+        total_count = len(filtered_cues)
+        has_more = (offset_val + len(sliced)) < total_count
+        max_raw_chars = max(20000, int(chunk_size))
+
+        if (
+            raw_srt_text is not None
+            and start_f is None
+            and end_f is None
+            and offset_val == 0
+            and not has_more
+            and len(raw_srt_text) <= max_raw_chars
+        ):
+            srt_text = raw_srt_text
         else:
             lines: List[str] = []
-            for idx, seg in enumerate(segments, start=1):
+            for idx, seg in enumerate(sliced, start=offset_val + 1):
                 lines.append(str(idx))
                 lines.append(
                     f"{_seconds_to_srt_time(seg['start'])} --> {_seconds_to_srt_time(seg['end'])}"
@@ -256,11 +352,18 @@ def read_transcript(
                 lines.append(str(seg.get("text") or ""))
                 lines.append("")
             srt_text = "\n".join(lines)
+
         return {
             "project_name": proj_dir.name,
             "format": "srt",
             "language": language,
             "duration_seconds": duration_seconds,
+            "total_count": total_count,
+            "offset": offset_val,
+            "limit": eff_limit,
+            "count": len(sliced),
+            "has_more": has_more,
+            "next_offset": (offset_val + len(sliced)) if has_more else None,
             "text": srt_text,
         }
 
@@ -502,6 +605,8 @@ def analyze_gaming_signals(
     if cached_wav.is_file() and cached_wav.stat().st_size > 1000:
         audio_file = str(cached_wav)
 
+    warnings_list: List[str] = []
+    detected_facecam_box: Optional[str] = None
     rms_values: List[float] = []
     audio_events: List[Dict[str, Any]] = []
     if audio_file or video_file or (proj_dir / "rms_cache.json").is_file():
@@ -513,7 +618,8 @@ def analyze_gaming_signals(
             )
             if rms_values:
                 audio_events = gaming_audio_detector.detect_audio_events(rms_values, sample_rate_hz=10.0)
-        except Exception:
+        except Exception as exc:
+            warnings_list.append(f"Audio RMS extraction failed: {exc}")
             rms_values = []
             audio_events = []
 
@@ -542,12 +648,14 @@ def analyze_gaming_signals(
                         else facecam_crop
                     )
                     if box:
+                        detected_facecam_box = str(box)
                         face_events = gaming_facecam_detector.detect_facecam_reactions(
                             video_path=video_file,
                             facecam_box_str=box,
                             candidate_timestamps=candidate_ts,
                         )
-        except Exception:
+        except Exception as exc:
+            warnings_list.append(f"Facecam detection failed: {exc}")
             face_events = []
 
     fused = gaming_scorer.fuse_gaming_scores(
@@ -592,6 +700,7 @@ def analyze_gaming_signals(
         "project_name": proj_dir.name,
         "language": eff_lang,
         "video_duration": round(video_duration, 2),
+        "facecam_box": detected_facecam_box,
         "signals_summary": {
             "audio_events_count": len(audio_events),
             "keyword_events_count": len(keyword_events),
@@ -600,4 +709,5 @@ def analyze_gaming_signals(
         },
         "candidates": peaks,
         "segments": windows,
+        "warnings": warnings_list,
     }
