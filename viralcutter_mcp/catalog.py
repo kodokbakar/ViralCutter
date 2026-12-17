@@ -279,7 +279,10 @@ def build_registry() -> Registry:
     reg.register_tool(
         ToolDef(
             name="read_transcript",
-            description="Read project transcript in tagged (XXs) chunks with 10% overlap, word-level JSON, segments, or SRT.",
+            description=(
+                "Read project transcript in tagged (XXs) chunks with 10% overlap, or bounded/filtered "
+                "word-level JSON, segments, or SRT (supports start_time/end_time and offset/limit pagination)."
+            ),
             input_schema={
                 "type": "object",
                 "additionalProperties": False,
@@ -290,6 +293,10 @@ def build_registry() -> Registry:
                     "chunk_index": {"type": "integer", "minimum": 0},
                     "chunk_size": {"type": "integer", "minimum": 50},
                     "tag_interval": {"type": "number", "minimum": 1},
+                    "start_time": {"type": "number", "minimum": 0},
+                    "end_time": {"type": "number", "minimum": 0},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 2000},
                 },
             },
             handler=transcript.read_transcript,

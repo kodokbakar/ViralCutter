@@ -1,10 +1,12 @@
 """Clip subtitle reading and editing services (100% pure stdlib)."""
 
 import json
+import math
 import os
 import re
+import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from viralcutter_mcp.security import (
     ALLOWED_SUBTITLE_EXTENSIONS,
@@ -166,7 +168,7 @@ def _render_ass(cues: List[Dict[str, Any]]) -> str:
     for cue in cues:
         st = _seconds_to_ass_ts(cue["start"])
         et = _seconds_to_ass_ts(cue["end"])
-        txt = str(cue.get("text") or "").replace("\n", "\\N")
+        txt = str(cue.get("text") or "").replace("\r\n", "\n").replace("\r", "").replace("\n", "\\N")
         dialogues.append(f"Dialogue: 0,{st},{et},Default,,0,0,0,,{txt}")
     return header + "\n".join(dialogues) + "\n"
 
@@ -249,16 +251,117 @@ def read_clip_subtitles(project_name: str, filename: Optional[str] = None) -> Di
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    tmp_path: Optional[Path] = None
     try:
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.tmp.",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(text)
+        os.replace(tmp_path, path)
     finally:
-        if tmp.exists():
+        if tmp_path is not None and tmp_path.exists():
             try:
-                tmp.unlink()
+                tmp_path.unlink()
             except OSError:
                 pass
+
+
+def _parse_cue_bounds(item: Dict[str, Any], idx: int) -> Tuple[float, float]:
+    if "start" not in item or "end" not in item:
+        raise ValidationError(f"Cue at index {idx} must include 'start' and 'end'")
+    raw_s = item["start"]
+    raw_e = item["end"]
+    if isinstance(raw_s, bool) or isinstance(raw_e, bool):
+        raise ValidationError(f"Cue at index {idx} start/end must be numbers, not booleans")
+    try:
+        start_v = float(raw_s)
+        end_v = float(raw_e)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"Cue at index {idx} has invalid numeric start/end: {exc}") from exc
+    if not (math.isfinite(start_v) and math.isfinite(end_v)):
+        raise ValidationError(f"Cue at index {idx} start/end must be finite numbers")
+    if start_v < 0.0:
+        raise ValidationError(f"Cue at index {idx} start ({start_v}) must be >= 0")
+    if end_v < start_v:
+        raise ValidationError(f"Cue at index {idx} end ({end_v}) must be >= start ({start_v})")
+    return start_v, end_v
+
+
+def _even_words(text_v: str, start_v: float, end_v: float) -> List[Dict[str, Any]]:
+    tokens = text_v.split()
+    if not tokens:
+        return []
+    if end_v <= start_v:
+        return [
+            {"word": tok, "start": round(start_v, 3), "end": round(start_v, 3)}
+            for tok in tokens
+        ]
+    step = (end_v - start_v) / len(tokens)
+    return [
+        {
+            "word": tok,
+            "start": round(start_v + wi * step, 3),
+            "end": round(start_v + (wi + 1) * step, 3),
+        }
+        for wi, tok in enumerate(tokens)
+    ]
+
+
+def _rescale_words(
+    raw_words: List[Any],
+    old_start: Optional[float],
+    old_end: Optional[float],
+    new_start: float,
+    new_end: float,
+    text_v: str,
+) -> List[Dict[str, Any]]:
+    if (
+        old_start is not None
+        and old_end is not None
+        and math.isfinite(old_start)
+        and math.isfinite(old_end)
+        and abs(new_start - old_start) <= 1e-6
+        and abs(new_end - old_end) <= 1e-6
+    ):
+        return [dict(w) if isinstance(w, dict) else w for w in raw_words]
+
+    if (
+        old_start is None
+        or old_end is None
+        or not math.isfinite(old_start)
+        or not math.isfinite(old_end)
+        or old_end <= old_start
+    ):
+        return _even_words(text_v, new_start, new_end)
+
+    scale = (new_end - new_start) / (old_end - old_start)
+    rescaled: List[Dict[str, Any]] = []
+    for w in raw_words:
+        if not isinstance(w, dict):
+            continue
+        w_copy = dict(w)
+        ws_raw = w_copy.get("start")
+        we_raw = w_copy.get("end")
+        if ws_raw is not None and we_raw is not None:
+            try:
+                ws = float(ws_raw)
+                we = float(we_raw)
+            except (TypeError, ValueError):
+                ws, we = old_start, old_start
+            if math.isfinite(ws) and math.isfinite(we):
+                new_ws = round(new_start + (ws - old_start) * scale, 3)
+                new_we = round(new_start + (we - old_start) * scale, 3)
+                new_ws = max(new_start, min(new_end, new_ws))
+                new_we = max(new_ws, min(new_end, new_we))
+                w_copy["start"] = new_ws
+                w_copy["end"] = new_we
+        rescaled.append(w_copy)
+    return rescaled
 
 
 def update_clip_subtitles(
@@ -278,14 +381,27 @@ def update_clip_subtitles(
         if target.is_file():
             try:
                 loaded = json.loads(target.read_text(encoding="utf-8-sig"))
-                if isinstance(loaded, dict):
-                    existing = loaded
-            except Exception:
-                existing = {}
+            except json.JSONDecodeError as exc:
+                raise ValidationError(
+                    f"Existing subtitle file '{target.name}' contains malformed JSON: {exc}"
+                ) from exc
+            if isinstance(loaded, dict):
+                existing = loaded
+            elif isinstance(loaded, list):
+                existing = {"segments": loaded}
+            else:
+                raise ValidationError(
+                    f"Existing subtitle file '{target.name}' must contain a JSON object or array"
+                )
 
         if segments is not None:
             if not isinstance(segments, list):
                 raise ValidationError("'segments' must be a list")
+            for idx, seg_item in enumerate(segments):
+                if not isinstance(seg_item, dict):
+                    raise ValidationError(f"Segment at index {idx} must be an object")
+                if "start" in seg_item or "end" in seg_item:
+                    _parse_cue_bounds(seg_item, idx)
             existing["segments"] = segments
             written_count = len(segments)
         elif cues is not None:
@@ -296,31 +412,32 @@ def update_clip_subtitles(
             for idx, cue in enumerate(cues):
                 if not isinstance(cue, dict):
                     raise ValidationError(f"Cue at index {idx} must be an object")
-                start_v = float(cue["start"])
-                end_v = float(cue["end"])
+                start_v, end_v = _parse_cue_bounds(cue, idx)
                 text_v = str(cue.get("text") or "").strip()
-                base_seg = dict(old_segs[idx]) if idx < len(old_segs) and isinstance(old_segs[idx], dict) else {}
+                old_seg = old_segs[idx] if idx < len(old_segs) and isinstance(old_segs[idx], dict) else {}
+                base_seg = dict(old_seg)
+                old_text = str(old_seg.get("text") or "").strip() if old_seg else ""
+                try:
+                    old_start = float(old_seg["start"]) if "start" in old_seg and old_seg["start"] is not None else None
+                    old_end = float(old_seg["end"]) if "end" in old_seg and old_seg["end"] is not None else None
+                except (TypeError, ValueError):
+                    old_start, old_end = None, None
+
                 base_seg["start"] = start_v
                 base_seg["end"] = end_v
                 base_seg["text"] = text_v
-                # Regenerate word timing only if words missing or text changed
-                if not base_seg.get("words") or (
-                    idx < len(old_segs)
-                    and str(old_segs[idx].get("text") or "").strip() != text_v
-                ):
-                    tokens = text_v.split()
-                    if tokens and end_v > start_v:
-                        step = (end_v - start_v) / len(tokens)
-                        base_seg["words"] = [
-                            {
-                                "word": tok,
-                                "start": round(start_v + wi * step, 3),
-                                "end": round(start_v + (wi + 1) * step, 3),
-                            }
-                            for wi, tok in enumerate(tokens)
-                        ]
-                    else:
-                        base_seg["words"] = []
+                # Regenerate word timing if words missing or text changed; rescale proportionally if only timing changed
+                if not base_seg.get("words") or idx >= len(old_segs) or old_text != text_v:
+                    base_seg["words"] = _even_words(text_v, start_v, end_v)
+                else:
+                    base_seg["words"] = _rescale_words(
+                        base_seg["words"],
+                        old_start=old_start,
+                        old_end=old_end,
+                        new_start=start_v,
+                        new_end=end_v,
+                        text_v=text_v,
+                    )
                 new_segs.append(base_seg)
             existing["segments"] = new_segs
             written_count = len(new_segs)
@@ -346,11 +463,12 @@ def update_clip_subtitles(
     for idx, item in enumerate(cue_list):
         if not isinstance(item, dict):
             raise ValidationError(f"Cue at index {idx} must be an object")
+        start_v, end_v = _parse_cue_bounds(item, idx)
         norm_cues.append(
             {
                 "index": idx + 1,
-                "start": float(item["start"]),
-                "end": float(item["end"]),
+                "start": start_v,
+                "end": end_v,
                 "text": str(item.get("text") or ""),
             }
         )

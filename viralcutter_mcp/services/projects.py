@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from viralcutter_mcp import PROTOCOL_VERSION, __version__
+from viralcutter_mcp.protocol import _redact_structure
 from viralcutter_mcp.security import (
     ALLOWED_SUBTITLE_EXTENSIONS,
     ALLOWED_VIDEO_EXTENSIONS,
@@ -60,7 +61,7 @@ def _normalize_rubric(raw_rubric: Any, score: int) -> Dict[str, Any]:
 
 def _load_segments_for_dir(proj_dir: Path) -> List[Dict[str, Any]]:
     for s_dir in (proj_dir, proj_dir / "smart_clips", proj_dir / "cuts", proj_dir / "final"):
-        for fname in ("viral_segments.json", "viral_segments.txt"):
+        for fname in ("viral_segments.txt", "viral_segments.json"):
             cand = s_dir / fname
             if cand.is_file():
                 try:
@@ -197,7 +198,7 @@ def get_system_info(transport_mode: str = "stdio") -> Dict[str, Any]:
 
         aj = job_manager.get_active_job()
         if aj is not None:
-            active_job = aj.to_status_response().model_dump()
+            active_job = _redact_structure(aj.to_status_response().model_dump())
     except Exception:
         active_job = None
 
@@ -238,15 +239,20 @@ def list_projects() -> Dict[str, Any]:
     if not virals_dir.is_dir():
         return {"projects": [], "count": 0, "virals_dir": str(virals_dir)}
 
+    virals_resolved = virals_dir.resolve()
+    uploads_resolved = uploads_dir.resolve()
     items: List[Dict[str, Any]] = []
     for entry in virals_dir.iterdir():
         if not entry.is_dir() or entry.name.startswith("."):
             continue
         try:
-            if entry.resolve() == uploads_dir.resolve():
+            entry_resolved = entry.resolve()
+            if entry_resolved.parent != virals_resolved:
                 continue
-        except Exception:
-            pass
+            if entry_resolved == uploads_resolved or is_protected_project_dir(entry_resolved, entry.name):
+                continue
+        except OSError:
+            continue
 
         try:
             st = entry.stat()
@@ -328,14 +334,26 @@ def get_project(project_name: str) -> Dict[str, Any]:
             and "input" not in p.name.lower()
         )
 
+    def _sanitize_cfg(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            cleaned: Dict[str, Any] = {}
+            for k, v in obj.items():
+                kl = str(k).lower()
+                if kl in {"api_key", "secret", "password"} or kl.endswith("_api_key"):
+                    continue
+                cleaned[k] = _sanitize_cfg(v)
+            return cleaned
+        if isinstance(obj, list):
+            return [_sanitize_cfg(item) for item in obj]
+        return _redact_structure(obj)
+
     process_config = None
     cfg_path = proj_dir / "process_config.json"
     if cfg_path.is_file():
         try:
             raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
             if isinstance(raw_cfg, dict):
-                raw_cfg.pop("api_key", None)
-                process_config = raw_cfg
+                process_config = _sanitize_cfg(raw_cfg)
         except Exception:
             pass
 
@@ -468,7 +486,7 @@ def list_clips(project_name: str) -> Dict[str, Any]:
                 if isinstance(seg, dict):
                     t = str(seg.get("title") or seg.get("hook_title") or "").strip()
                     if t:
-                        safe_t = re.sub(r"[^\w\s]", "", t).replace(" ", "_").lower()
+                        safe_t = "".join(c for c in t if c.isalnum() or c in " _-").strip().replace(" ", "_").lower()
                         if safe_t and (safe_t in stem.lower() or stem.lower() in safe_t):
                             matched_seg = seg
                             break
@@ -565,14 +583,22 @@ def list_gdrive_videos(
                     sz = None
                 videos.append(
                     {
-                        "id": full_path,
+                        "id": None,
+                        "gdrive_file_id": None,
                         "name": os.path.basename(full_path),
                         "size": sz,
                         "size_formatted": _format_size(sz),
                         "path": full_path,
+                        "video_path": full_path,
                     }
                 )
-            return {"available": True, "mode": "colab_mount", "videos": videos, "count": len(videos)}
+            return {
+                "available": True,
+                "mode": "colab_mount",
+                "videos": videos,
+                "count": len(videos),
+                "hint": "Colab Drive mount detected; pass 'path' as video_path to prepare_video (not gdrive_file_id).",
+            }
     except Exception:
         pass
 

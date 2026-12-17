@@ -1,5 +1,6 @@
 """Declarative MCP Tool, Resource, ResourceTemplate, and Prompt registry (pure stdlib)."""
 
+import math
 import re
 import urllib.parse
 from dataclasses import dataclass, field
@@ -115,14 +116,14 @@ def _validate_value(value: Any, prop_schema: Dict[str, Any], path: str) -> Optio
     if not isinstance(prop_schema, dict):
         return None
 
+    if value is None:
+        return None
+
     expected = prop_schema.get("type")
     if expected is not None:
         types = expected if isinstance(expected, list) else [expected]
         if not any(_check_type(value, t) for t in types):
             return f"Field '{path}' expected type {expected}, got {type(value).__name__}"
-
-    if value is None:
-        return None
 
     enum_vals = prop_schema.get("enum")
     if enum_vals is not None and value not in enum_vals:
@@ -134,6 +135,8 @@ def _validate_value(value: Any, prop_schema: Dict[str, Any], path: str) -> Optio
             return f"Field '{path}' must have length >= {min_len}"
 
     if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if not math.isfinite(value):
+            return f"Field '{path}' must be a finite number"
         minimum = prop_schema.get("minimum")
         maximum = prop_schema.get("maximum")
         if minimum is not None and value < minimum:
