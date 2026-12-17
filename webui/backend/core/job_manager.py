@@ -14,7 +14,11 @@ from webui.backend.config import (
     PYTHON_EXECUTABLE,
     VIRALS_DIR,
 )
-from webui.backend.schemas.jobs import JobRunRequest, JobStatusResponse
+from webui.backend.schemas.jobs import (
+    JobRunRequest,
+    JobStatusResponse,
+    is_custom_cmd_allowed,
+)
 
 STAGE_RULES = [
     ("starting download", "Download"),
@@ -356,6 +360,10 @@ class JobManager:
             return self.jobs.get(job_id)
 
     def start_job(self, request: JobRunRequest) -> Job:
+        if request.custom_cmd and not is_custom_cmd_allowed():
+            raise PermissionError(
+                "custom_cmd is disabled unless VIRALCUTTER_ALLOW_CUSTOM_CMD=1 is explicitly set"
+            )
         with self.lock:
             if self.active_job is not None and self.active_job.status in ("pending", "running"):
                 raise JobConflictError("A job is currently in progress")

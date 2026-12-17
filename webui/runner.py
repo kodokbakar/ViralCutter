@@ -22,6 +22,7 @@ if str(project_root) not in sys.path:
 if str(webui_dir) not in sys.path:
     sys.path.insert(0, str(webui_dir))
 
+from viralcutter_mcp.security import is_loopback_host
 from webui.tunnel import CloudflaredTunnel
 
 
@@ -54,7 +55,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "--host",
         type=str,
         default=None,
-        help="Host address to bind to (default: 0.0.0.0 in colab, otherwise VIRALCUTTER_HOST / 0.0.0.0)",
+        help="Host address to bind to (default: 0.0.0.0 in colab, otherwise VIRALCUTTER_HOST / 127.0.0.1)",
     )
     parser.add_argument(
         "--port",
@@ -95,7 +96,7 @@ def ensure_frontend_built():
             print("[WARN] Frontend dist not built and npm not found. Run 'npm run build' inside webui/frontend.")
 
 
-def launch_modern_webui(args, host: str = "0.0.0.0", port: int = 7860, tunnel_type: str = "none"):
+def launch_modern_webui(args, host: str = "127.0.0.1", port: int = 7860, tunnel_type: str = "none"):
     """Launch the modern FastAPI + React SPA WebUI with optional Cloudflare auto-tunneling."""
     import uvicorn
     from webui.backend.config import ensure_directories
@@ -117,6 +118,12 @@ def launch_modern_webui(args, host: str = "0.0.0.0", port: int = 7860, tunnel_ty
     active_public_url: Optional[str] = None
     had_orig_mcp_token = "VIRALCUTTER_MCP_TOKEN" in os.environ
     orig_mcp_token = os.environ.get("VIRALCUTTER_MCP_TOKEN")
+    had_orig_allowed_origins = "VIRALCUTTER_MCP_ALLOWED_ORIGINS" in os.environ
+    orig_allowed_origins = os.environ.get("VIRALCUTTER_MCP_ALLOWED_ORIGINS")
+    had_orig_tunnel_active = "VIRALCUTTER_TUNNEL_ACTIVE" in os.environ
+    orig_tunnel_active = os.environ.get("VIRALCUTTER_TUNNEL_ACTIVE")
+    had_orig_bind_host = "VIRALCUTTER_BIND_HOST" in os.environ
+    orig_bind_host = os.environ.get("VIRALCUTTER_BIND_HOST")
 
     def _print_mcp_banner(tunnel_url: str, generated_token: Optional[str]) -> None:
         mcp_url = f"{tunnel_url.rstrip('/')}/mcp"
@@ -138,8 +145,10 @@ def launch_modern_webui(args, host: str = "0.0.0.0", port: int = 7860, tunnel_ty
         print(f"🔗 MCP URL: {mcp_url}")
         if generated_token:
             print(f"🔑 Auto-generated VIRALCUTTER_MCP_TOKEN: {generated_token}")
+            print("🔒 Note: Same Bearer token also protects /api/v1/* while tunnel/public mode is active.")
+            print("⚠️  Security: Clear notebook cell outputs before saving or sharing .ipynb files.")
         else:
-            print("🔑 Auth: Using existing VIRALCUTTER_MCP_TOKEN from environment")
+            print("🔑 Auth: Using existing VIRALCUTTER_MCP_TOKEN from environment (protects /mcp and /api/v1/*)")
         print("📋 Antigravity mcp_config.json snippet:")
         print(snippet)
         print("=" * 76 + "\n")
@@ -171,13 +180,32 @@ def launch_modern_webui(args, host: str = "0.0.0.0", port: int = 7860, tunnel_ty
         else:
             print("[WARN] Ngrok tunnel could not be established; accessing locally/on network.")
 
+    os.environ["VIRALCUTTER_BIND_HOST"] = host
     if active_public_url:
+        os.environ["VIRALCUTTER_TUNNEL_ACTIVE"] = "1"
+        existing_origins = [
+            item.strip()
+            for item in os.environ.get("VIRALCUTTER_MCP_ALLOWED_ORIGINS", "").split(",")
+            if item.strip()
+        ]
+        if active_public_url not in existing_origins:
+            existing_origins.append(active_public_url)
+            os.environ["VIRALCUTTER_MCP_ALLOWED_ORIGINS"] = ",".join(existing_origins)
+
+    needs_token = bool(active_public_url) or (not is_loopback_host(host))
+    if needs_token:
         existing_token = (os.environ.get("VIRALCUTTER_MCP_TOKEN") or "").strip()
         generated_token: Optional[str] = None
         if not existing_token:
             generated_token = secrets.token_urlsafe(24)
             os.environ["VIRALCUTTER_MCP_TOKEN"] = generated_token
-        _print_mcp_banner(active_public_url, generated_token)
+        if active_public_url:
+            _print_mcp_banner(active_public_url, generated_token)
+        elif generated_token:
+            print(
+                f"🔑 Non-loopback host '{host}' active: auto-generated VIRALCUTTER_MCP_TOKEN "
+                f"protecting /mcp and /api/v1/*: {generated_token}"
+            )
 
     def cleanup():
         nonlocal tunnel, ngrok_tunnel
@@ -192,15 +220,29 @@ def launch_modern_webui(args, host: str = "0.0.0.0", port: int = 7860, tunnel_ty
             os.environ["VIRALCUTTER_MCP_TOKEN"] = orig_mcp_token
         else:
             os.environ.pop("VIRALCUTTER_MCP_TOKEN", None)
+        if had_orig_allowed_origins and orig_allowed_origins is not None:
+            os.environ["VIRALCUTTER_MCP_ALLOWED_ORIGINS"] = orig_allowed_origins
+        else:
+            os.environ.pop("VIRALCUTTER_MCP_ALLOWED_ORIGINS", None)
+        if had_orig_tunnel_active and orig_tunnel_active is not None:
+            os.environ["VIRALCUTTER_TUNNEL_ACTIVE"] = orig_tunnel_active
+        else:
+            os.environ.pop("VIRALCUTTER_TUNNEL_ACTIVE", None)
+        if had_orig_bind_host and orig_bind_host is not None:
+            os.environ["VIRALCUTTER_BIND_HOST"] = orig_bind_host
+        else:
+            os.environ.pop("VIRALCUTTER_BIND_HOST", None)
     atexit.register(cleanup)
 
     def _sig_handler(signum, frame):
         cleanup()
         sys.exit(0)
 
+    prev_sigint = None
+    prev_sigterm = None
     try:
-        signal.signal(signal.SIGINT, _sig_handler)
-        signal.signal(signal.SIGTERM, _sig_handler)
+        prev_sigint = signal.signal(signal.SIGINT, _sig_handler)
+        prev_sigterm = signal.signal(signal.SIGTERM, _sig_handler)
     except (ValueError, AttributeError):
         pass
 
@@ -214,6 +256,17 @@ def launch_modern_webui(args, host: str = "0.0.0.0", port: int = 7860, tunnel_ty
         )
     finally:
         cleanup()
+        try:
+            atexit.unregister(cleanup)
+        except Exception:
+            pass
+        try:
+            if prev_sigint is not None:
+                signal.signal(signal.SIGINT, prev_sigint)
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+        except (ValueError, AttributeError):
+            pass
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -230,7 +283,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if colab_drive_virals.exists() and "VIRALCUTTER_OUTPUT_DIR" not in os.environ:
             os.environ["VIRALCUTTER_OUTPUT_DIR"] = str(colab_drive_virals)
     else:
-        host = args.host or os.environ.get("VIRALCUTTER_HOST", "0.0.0.0")
+        host = args.host or os.environ.get("VIRALCUTTER_HOST", "127.0.0.1")
         port = args.port or int(os.environ.get("VIRALCUTTER_PORT", 7860))
         tunnel_type = args.tunnel if args.tunnel is not None else "none"
 
