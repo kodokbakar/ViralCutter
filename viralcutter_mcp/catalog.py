@@ -32,6 +32,20 @@ def _read_project_segments_resource(project_name: str) -> str:
     raise FileNotFoundError(f"No viral_segments.json or viral_segments.txt found in '{proj_dir.name}'")
 
 
+def _read_project_transcript_resource(project_name: str) -> str:
+    res = transcript.read_transcript(project_name=project_name, format="tagged")
+    text = res.get("text", "")
+    if res.get("has_more"):
+        total_chunks = res.get("total_chunks", 1)
+        total_chars = res.get("total_chars", len(text))
+        text += (
+            f"\n\n[TRUNCATED: showing chunk 0 of {total_chunks} ({total_chars} total chars). "
+            f"Call read_transcript(project_name={project_name!r}, format='tagged', "
+            f"chunk_index=1..{total_chunks - 1}) to read remaining chunks.]"
+        )
+    return text
+
+
 def _prompt_podcast(
     project_name: str,
     num_segments: str = "3",
@@ -580,11 +594,13 @@ def build_registry() -> Registry:
         ResourceTemplateDef(
             uri_template="viralcutter://projects/{project_name}/transcript",
             name="Project Transcript",
-            description="Tagged (XXs) transcript for a ViralCutter project.",
+            description=(
+                "Tagged (XXs) transcript for a ViralCutter project "
+                "(returns chunk 0 with a truncation notice if total length exceeds 20,000 chars; "
+                "use read_transcript with chunk_index for remaining chunks)."
+            ),
             mime_type="text/plain",
-            handler=lambda project_name: transcript.read_transcript(
-                project_name=project_name, format="tagged"
-            )["text"],
+            handler=_read_project_transcript_resource,
         )
     )
     reg.register_resource_template(

@@ -20,7 +20,37 @@ from viralcutter_mcp.catalog import create_default_server  # noqa: E402
 from viralcutter_mcp.transports.stdio import StdioTransport  # noqa: E402
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="viralcutter_mcp",
+        description="ViralCutter MCP Stdio Server",
+    )
+    parser.add_argument(
+        "--stdio",
+        action="store_true",
+        help="Run JSON-RPC 2.0 transport over stdio (default)",
+    )
+    parser.add_argument(
+        "--version",
+        action="store_true",
+        help="Print ViralCutter MCP version to stderr and exit",
+    )
+    # Redirect argparse output strictly to stderr to preserve fd-1 JSON-RPC isolation.
+    orig_stdout = sys.stdout
+    sys.stdout = sys.stderr
+    try:
+        args = parser.parse_args(argv)
+    finally:
+        sys.stdout = orig_stdout
+
+    if args.version:
+        from viralcutter_mcp import __version__
+
+        print(f"viralcutter-mcp {__version__}", file=sys.stderr)
+        return 0
+
     server = create_default_server()
     transport = StdioTransport(server=server, output_stream=_proto_stream)
     try:

@@ -1,9 +1,11 @@
 """Line-delimited JSON-RPC 2.0 over stdio transport (100% pure stdlib, zero asyncio.run)."""
 
+import json
 import sys
 import threading
 from typing import BinaryIO, Optional
 
+from viralcutter_mcp.protocol import PARSE_ERROR, make_error_response, parse_json_strict
 from viralcutter_mcp.server import MCPServer
 
 
@@ -23,8 +25,17 @@ class StdioTransport:
 
     def _write_line(self, line: str) -> None:
         data = (line + "\n").encode("utf-8")
+        view = memoryview(data)
         with self._write_lock:
-            self.output_stream.write(data)
+            written = 0
+            total = len(view)
+            while written < total:
+                n = self.output_stream.write(view[written:])
+                if n is None:
+                    break
+                if n == 0:
+                    raise OSError("Short write: output stream wrote 0 bytes")
+                written += n
             self.output_stream.flush()
 
     def run(self) -> None:
@@ -35,8 +46,21 @@ class StdioTransport:
             line = raw_bytes.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
-            response = self.server.handle_raw_message_sync(
-                line, context={"transport_mode": "stdio"}
+            try:
+                payload = parse_json_strict(line)
+            except (json.JSONDecodeError, ValueError) as exc:
+                err_line = json.dumps(
+                    make_error_response(None, PARSE_ERROR, f"Parse error: {exc}"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
+                self._write_line(err_line)
+                continue
+
+            resp = self.server.handle_json_payload_sync(
+                payload, context={"transport_mode": "stdio"}
             )
-            if response is not None:
-                self._write_line(response)
+            if resp is not None:
+                self._write_line(
+                    json.dumps(resp, ensure_ascii=False, allow_nan=False)
+                )
