@@ -563,3 +563,172 @@ def test_cut_segments_forwards_transition_options(tmp_path):
         assert kwargs["j_cut_sec"] == 0.15
         assert "l_cut_sec" not in kwargs
 
+
+def test_build_ffmpeg_splice_command_audio_fade_zero_and_tiny_slice_clamping():
+    cmd_no_fade = build_ffmpeg_splice_command(
+        "input.mp4",
+        [(0.0, 2.0), (4.0, 6.0)],
+        "out.mp4",
+        audio_fade_ms=0.0,
+    )
+    fg_no_fade = cmd_no_fade[cmd_no_fade.index("-filter_complex") + 1]
+    assert "afade=" not in fg_no_fade
+    assert "concat=n=2:v=1:a=1[outv][outa]" in fg_no_fade
+
+    # Tiny slice (0.06s): 50ms fade clamps to 0.06 * 0.25 = 0.015s;
+    # ultra-tiny slice (0.01s): 0.01 * 0.25 = 0.0025s < 0.005s -> afade skipped on slice 1
+    cmd_tiny = build_ffmpeg_splice_command(
+        "input.mp4",
+        [(0.0, 0.06), (1.0, 1.01), (2.0, 4.0)],
+        "out.mp4",
+        audio_fade_ms=50.0,
+    )
+    fg_tiny = cmd_tiny[cmd_tiny.index("-filter_complex") + 1]
+    parts = fg_tiny.split(";")
+    a0_part = next(p for p in parts if p.endswith("[a0]"))
+    a1_part = next(p for p in parts if p.endswith("[a1]"))
+    assert "afade=t=out:st=0.045:d=0.015:curve=qsin" in a0_part
+    assert "afade=" not in a1_part
+
+
+def test_splice_topic_segments_cleans_temp_dir_on_error(tmp_path):
+    import subprocess
+
+    video = str(tmp_path / "long.mp4")
+    out = str(tmp_path / "out.mp4")
+    segments = [(float(i * 2), float(i * 2 + 1)) for i in range(12)]
+
+    with patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, "ffmpeg")):
+        with pytest.raises(subprocess.CalledProcessError):
+            splice_topic_segments(video, segments, out, has_audio=True, max_slices_per_pass=5)
+
+    assert not list(tmp_path.glob("temp_splice_*"))
+
+
+def test_build_ffmpeg_splice_command_punch_in_zoom_offset_scale_clamp_and_sar():
+    # slice_index_offset=3 -> slice 0 (global 3, odd) zooms; slice 1 (global 4, even) does not
+    cmd = build_ffmpeg_splice_command(
+        "input.mp4",
+        [(0.0, 2.0), (5.0, 7.0)],
+        "out.mp4",
+        punch_in_zoom=True,
+        punch_in_scale=2.0,  # clamps to 1.35
+        video_width=1280,
+        video_height=720,
+        video_sar="4:3",
+        slice_index_offset=3,
+    )
+    fg = cmd[cmd.index("-filter_complex") + 1]
+    parts = fg.split(";")
+    v0 = next(p for p in parts if p.endswith("[v0]"))
+    v1 = next(p for p in parts if p.endswith("[v1]"))
+    assert "crop=w='trunc(iw/1.3500/2)*2':h='trunc(ih/1.3500/2)*2'" in v0
+    assert "scale=1280:720:flags=lanczos,setsar=4/3[v0]" in v0
+    assert "crop=" not in v1
+    assert "setsar=4/3[v1]" in v1
+
+    # punch_in_scale <= 1.0 clamps to 1.0 -> no crop emitted
+    cmd_min = build_ffmpeg_splice_command(
+        "input.mp4",
+        [(0.0, 2.0), (5.0, 7.0)],
+        "out.mp4",
+        punch_in_zoom=True,
+        punch_in_scale=0.8,
+        video_width=1280,
+        video_height=720,
+    )
+    fg_min = cmd_min[cmd_min.index("-filter_complex") + 1]
+    assert "crop=" not in fg_min
+
+
+def test_splice_topic_segments_chunked_punch_in_zoom_preserves_slice_offset(tmp_path):
+    video = str(tmp_path / "src.mp4")
+    out = str(tmp_path / "out.mp4")
+    segments = [(float(i * 2), float(i * 2 + 1)) for i in range(5)]
+    fake_info = {"has_audio": True, "width": 1920, "height": 1080, "sar": "1:1"}
+
+    with patch("scripts.smart_clipping.probe_media_stream_info", return_value=fake_info), \
+         patch("subprocess.run") as mock_run:
+        splice_topic_segments(
+            video,
+            segments,
+            out,
+            punch_in_zoom=True,
+            max_slices_per_pass=3,
+        )
+        # 5 slices with max_slices_per_pass=3 -> chunk 0 (3 slices) + chunk 1 (2 slices) + concat = 3
+        assert mock_run.call_count == 3
+        chunk0_cmd = mock_run.call_args_list[0][0][0]
+        chunk1_cmd = mock_run.call_args_list[1][0][0]
+        fg0 = chunk0_cmd[chunk0_cmd.index("-filter_complex") + 1]
+        fg1 = chunk1_cmd[chunk1_cmd.index("-filter_complex") + 1]
+
+        # Chunk 0 (offset=0): v0 even, v1 odd (zoomed), v2 even
+        assert "crop=" not in next(p for p in fg0.split(";") if p.endswith("[v0]"))
+        assert "crop=" in next(p for p in fg0.split(";") if p.endswith("[v1]"))
+        assert "crop=" not in next(p for p in fg0.split(";") if p.endswith("[v2]"))
+
+        # Chunk 1 (offset=3): v0 is global slice 3 (odd -> zoomed), v1 is global slice 4 (even)
+        assert "crop=" in next(p for p in fg1.split(";") if p.endswith("[v0]"))
+        assert "crop=" not in next(p for p in fg1.split(";") if p.endswith("[v1]"))
+    assert not list(tmp_path.glob("temp_splice_*"))
+
+
+def test_build_ffmpeg_splice_command_jl_cut_gap_duration_media_limits_and_l_only():
+    # L-cut only + 0.25*L duration clamp + gap clamp + media_duration clamp
+    # Slice 0: (1.0, 1.4) L=0.4 (0.25*L=0.10); Slice 1: (1.44, 3.0) gap=0.04 -> eff_l_0 clamped to 0.04
+    cmd = build_ffmpeg_splice_command(
+        "input.mp4",
+        [(1.0, 1.4), (1.44, 3.0), (5.0, 7.0)],
+        "out.mp4",
+        j_cut_sec=0.0,
+        l_cut_sec=0.25,
+        media_duration=5.05,
+    )
+    t_indices = [idx for idx, tok in enumerate(cmd) if tok == "-t"]
+    in_durs = [float(cmd[idx + 1]) for idx in t_indices]
+    # Slice 0 core=0.40 + clamped eff_l_0=0.04 -> 0.44
+    assert in_durs[0] == pytest.approx(0.44, abs=1e-6)
+    # Slice 1 core=1.56 + eff_l_1 clamped by 0.25*L=0.39, gap=2.0, media_duration=5.05-3.0=2.05 -> 0.25
+    assert in_durs[1] == pytest.approx(1.81, abs=1e-6)
+    # Slice 2 is last -> eff_l_2=0.0 -> 2.00
+    assert in_durs[2] == pytest.approx(2.00, abs=1e-6)
+
+    fg = cmd[cmd.index("-filter_complex") + 1]
+    assert "adelay=400:all=1" in fg
+    assert "adelay=1960:all=1" in fg
+    assert "amix=inputs=3:duration=longest:normalize=0,atrim=duration=3.960,asetpts=PTS-STARTPTS[outa]" in fg
+
+
+def test_cut_segments_forwards_response_level_opts_and_scale(tmp_path):
+    from scripts import cut_segments
+
+    project_folder = str(tmp_path)
+    (tmp_path / "input.mp4").write_bytes(b"dummy")
+    segments_data = {
+        "l_cut_sec": 0.12,
+        "punch_in_scale": 1.20,
+        "segments": [
+            {
+                "title": "Response Opts Clip",
+                "score": 85,
+                "start_time": 0.0,
+                "duration": 10.0,
+                "segments_to_splice": [(0.0, 5.0), (10.0, 15.0)],
+            }
+        ],
+    }
+    with patch("scripts.cut_segments.check_nvenc_support", return_value=False), \
+         patch("scripts.smart_clipping.splice_topic_segments") as mock_splice, \
+         patch("scripts.cut_json.cut_json_transcript"):
+        cut_segments.cut(
+            segments_data,
+            project_folder=project_folder,
+            skip_video=False,
+            punch_in_scale=1.15,
+        )
+        _, kwargs = mock_splice.call_args
+        assert kwargs["l_cut_sec"] == 0.12
+        assert kwargs["punch_in_scale"] == 1.15
+
+

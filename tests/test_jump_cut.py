@@ -291,3 +291,88 @@ def test_run_smart_clipping_pipeline_computes_rms_once_and_cli_flags_declared(tm
         "--smart-l-cut",
     ):
         assert flag in main_src
+
+
+def test_run_smart_clipping_pipeline_guard_disabled_and_forwards_transitions(tmp_path):
+    wav_path = tmp_path / "audio_16k.wav"
+    _write_synthetic_wav(
+        wav_path,
+        duration_sec=10.0,
+        segments_amp=[
+            (1.0, 2.0, 0.6),
+            (2.4, 3.0, 0.3),  # audible burst in gap; guard=False must still cut it
+            (3.5, 4.5, 0.6),
+        ],
+    )
+    (tmp_path / "input.mp4").write_bytes(b"fake video content")
+    transcript = {
+        "segments": [
+            {
+                "start": 1.0,
+                "end": 4.5,
+                "text": "Start end",
+                "words": [
+                    {"word": "Start", "start": 1.0, "end": 2.0},
+                    {"word": "end", "start": 3.5, "end": 4.5},
+                ],
+            }
+        ]
+    }
+    (tmp_path / "input.json").write_text(json.dumps(transcript), encoding="utf-8")
+
+    llm_resp = json.dumps({
+        "topics": [
+            {
+                "title": "Transition Test",
+                "score": 90,
+                "segments": {
+                    "hook": {"start_time": 1.0, "end_time": 4.5, "text": "Start end"},
+                },
+            }
+        ]
+    })
+
+    from scripts import gaming_audio_detector
+    with patch("scripts.create_viral_segments.load_transcript", return_value=[]), \
+         patch("scripts.create_viral_segments.preprocess_transcript_for_ai", return_value="dummy"), \
+         patch("scripts.smart_clipping.query_ai_backend", return_value=llm_resp), \
+         patch("scripts.smart_clipping.compute_audio_energy_score", return_value=80.0), \
+         patch("scripts.smart_clipping.splice_topic_segments") as mock_splice, \
+         patch.object(
+             gaming_audio_detector,
+             "extract_audio_rms_curve",
+             wraps=gaming_audio_detector.extract_audio_rms_curve,
+         ) as spy_rms:
+        res = smart_clipping.run_smart_clipping_pipeline(
+            project_folder=str(tmp_path),
+            min_duration=2.0,
+            max_duration=60.0,
+            remove_dead_air=True,
+            silence_threshold=0.6,
+            target_pause=0.18,
+            audio_energy_guard=False,
+            render_clips=True,
+            audio_fade_ms=0.0,
+            punch_in_zoom=True,
+            punch_in_scale=1.12,
+            j_cut_sec=0.12,
+            l_cut_sec=0.08,
+        )
+
+        assert spy_rms.call_count == 0
+        seg = res["segments"][0]
+        assert len(seg["segments_to_splice"]) == 2
+        assert seg["audio_fade_ms"] == 0.0
+        assert seg["punch_in_zoom"] is True
+        assert seg["punch_in_scale"] == 1.12
+        assert seg["j_cut_sec"] == 0.12
+        assert seg["l_cut_sec"] == 0.08
+
+        mock_splice.assert_called_once()
+        _, kwargs = mock_splice.call_args
+        assert kwargs["audio_fade_ms"] == 0.0
+        assert kwargs["punch_in_zoom"] is True
+        assert kwargs["punch_in_scale"] == 1.12
+        assert kwargs["j_cut_sec"] == 0.12
+        assert kwargs["l_cut_sec"] == 0.08
+

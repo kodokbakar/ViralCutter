@@ -171,3 +171,43 @@ def test_smart_clipping_e2e_silent_video_only(tmp_path):
     info = json.loads(probe.stdout)
     assert float(info["format"]["duration"]) == pytest.approx(4.0, abs=0.15)
     assert [s["codec_type"] for s in info["streams"]] == ["video"]
+
+
+def test_smart_clipping_e2e_chunked_fallback_and_audio_fade_zero_real_ffmpeg(tmp_path):
+    video_path = str(tmp_path / "chunk_src.mp4")
+    create_synthetic_video(video_path, duration=9, include_audio=True)
+
+    # 4 slices with max_slices_per_pass=3 forces chunk 0 (3 slices) + chunk 1 (1 trailing slice)
+    segments_to_splice = [(0.5, 1.5), (2.5, 3.5), (4.5, 5.5), (6.5, 7.5)]
+    output_clip = str(tmp_path / "chunk_out.mp4")
+
+    result_path = splice_topic_segments(
+        video_path,
+        segments_to_splice,
+        output_clip,
+        audio_fade_ms=0.0,
+        punch_in_zoom=True,
+        punch_in_scale=1.10,
+        max_slices_per_pass=3,
+    )
+    assert os.path.exists(result_path)
+    assert not list(tmp_path.glob("temp_splice_*"))
+
+    probe = subprocess.run(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration:stream=codec_type,width,height",
+            "-of", "json",
+            result_path,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    info = json.loads(probe.stdout)
+    assert float(info["format"]["duration"]) == pytest.approx(4.0, abs=0.20)
+    assert {"video", "audio"} <= {s["codec_type"] for s in info["streams"]}
+    v_stream = next(s for s in info["streams"] if s["codec_type"] == "video")
+    assert v_stream["width"] == 320
+    assert v_stream["height"] == 240
+
