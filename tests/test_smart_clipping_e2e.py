@@ -1,22 +1,29 @@
+import json
 import os
 import subprocess
 import pytest
+from scripts.cut_json import cut_json_transcript
 from scripts.smart_clipping import (
+    probe_media_stream_info,
     snap_narrative_topic_segments,
     splice_topic_segments,
 )
 
-def create_synthetic_video(output_path: str, duration: int = 15):
+def create_synthetic_video(output_path: str, duration: int = 15, include_audio: bool = True):
     cmd = [
         "ffmpeg", "-y",
         "-f", "lavfi",
         "-i", f"testsrc=duration={duration}:size=320x240:rate=30",
-        "-f", "lavfi",
-        "-i", f"sine=frequency=1000:duration={duration}",
-        "-c:v", "libx264",
-        "-c:a", "aac",
-        output_path
     ]
+    if include_audio:
+        cmd.extend([
+            "-f", "lavfi",
+            "-i", f"sine=frequency=1000:duration={duration}",
+        ])
+    cmd.extend(["-c:v", "libx264"])
+    if include_audio:
+        cmd.extend(["-c:a", "aac"])
+    cmd.append(output_path)
     subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 def test_smart_clipping_end_to_end(tmp_path):
@@ -72,3 +79,95 @@ def test_smart_clipping_end_to_end(tmp_path):
     dur = float(res.stdout.strip())
     # Spliced segments: ~2.1s + ~3.1s + ~2.1s = ~7.3s
     assert 6.0 <= dur <= 9.0
+
+
+def test_smart_clipping_e2e_single_pass_cold_open_punch_in_j_cut_and_subtitle_sync(tmp_path):
+    video_path = str(tmp_path / "cold_open_src.mp4")
+    create_synthetic_video(video_path, duration=14, include_audio=True)
+
+    # Non-monotonic cold-open slice order: 2s + 2s + 3s = 7.0s
+    segments_to_splice = [(11.0, 13.0), (1.0, 3.0), (5.0, 8.0)]
+    output_clip = str(tmp_path / "cold_open_out.mp4")
+
+    result_path = splice_topic_segments(
+        video_path,
+        segments_to_splice,
+        output_clip,
+        audio_fade_ms=20.0,
+        punch_in_zoom=True,
+        punch_in_scale=1.10,
+        j_cut_sec=0.15,
+        l_cut_sec=0.10,
+    )
+    assert os.path.exists(result_path)
+
+    probe = subprocess.run(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration:stream=codec_type,width,height",
+            "-of", "json",
+            result_path,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    info = json.loads(probe.stdout)
+    dur = float(info["format"]["duration"])
+    assert dur == pytest.approx(7.0, abs=0.15)
+
+    stream_types = {s["codec_type"] for s in info["streams"]}
+    assert {"video", "audio"} <= stream_types
+    v_stream = next(s for s in info["streams"] if s["codec_type"] == "video")
+    assert v_stream["width"] == 320
+    assert v_stream["height"] == 240
+
+    # Verify cut_json_transcript maps words cleanly to the 0..7s zero-drift timeline
+    in_json = tmp_path / "input.json"
+    out_json = tmp_path / "processed.json"
+    in_json.write_text(
+        json.dumps({
+            "segments": [{
+                "start": 0.0,
+                "end": 14.0,
+                "text": "core_word payoff_word",
+                "words": [
+                    {"word": "core_word", "start": 1.5, "end": 2.0},
+                    {"word": "payoff_word", "start": 11.5, "end": 12.2},
+                ],
+            }]
+        }),
+        encoding="utf-8",
+    )
+    cut_json_transcript(str(in_json), str(out_json), 1.0, 13.0, segments_to_splice=segments_to_splice)
+    sub_data = json.loads(out_json.read_text(encoding="utf-8"))
+    words_out = {w["word"]: w for seg in sub_data["segments"] for w in seg.get("words", [])}
+    assert words_out["payoff_word"]["start"] == pytest.approx(0.5, abs=0.02)
+    assert words_out["core_word"]["start"] == pytest.approx(2.5, abs=0.02)
+
+
+def test_smart_clipping_e2e_silent_video_only(tmp_path):
+    video_path = str(tmp_path / "silent_src.mp4")
+    create_synthetic_video(video_path, duration=10, include_audio=False)
+
+    probed = probe_media_stream_info(video_path)
+    assert probed["has_audio"] is False
+
+    output_clip = str(tmp_path / "silent_out.mp4")
+    result_path = splice_topic_segments(video_path, [(1.0, 3.0), (6.0, 8.0)], output_clip)
+    assert os.path.exists(result_path)
+
+    probe = subprocess.run(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration:stream=codec_type",
+            "-of", "json",
+            result_path,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    info = json.loads(probe.stdout)
+    assert float(info["format"]["duration"]) == pytest.approx(4.0, abs=0.15)
+    assert [s["codec_type"] for s in info["streams"]] == ["video"]

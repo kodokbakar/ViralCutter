@@ -3,6 +3,8 @@ import pytest
 from unittest.mock import patch
 from scripts.smart_clipping import (
     build_ffmpeg_cut_command,
+    build_ffmpeg_splice_command,
+    probe_media_stream_info,
     splice_topic_segments,
     extract_audio_for_transcription,
 )
@@ -23,8 +25,14 @@ def test_splice_topic_segments_multi(mock_run, tmp_path):
     segments = [(1.0, 5.0), (12.0, 20.0), (30.0, 40.0)]
 
     splice_topic_segments(video, segments, out, temp_dir=str(tmp_path))
-    # mock_run should be called 3 times for cuts, 1 time for concat = 4 times
-    assert mock_run.call_count == 4
+    # Single-pass filter_complex executes 1 ffmpeg process with zero subseg_*.mp4 files
+    assert mock_run.call_count == 1
+    cmd = mock_run.call_args[0][0]
+    assert "-filter_complex" in cmd
+    fg = cmd[cmd.index("-filter_complex") + 1]
+    assert "concat=n=3:v=1:a=1" in fg
+    assert "afade=" in fg
+    assert not list(tmp_path.glob("subseg_*.mp4"))
 
 @patch("subprocess.run")
 def test_splice_topic_segments_single(mock_run, tmp_path):
@@ -64,18 +72,16 @@ def test_build_ffmpeg_cut_command_hardware_encoder():
 
 @patch("subprocess.run")
 def test_splice_topic_segments_supports_video_codec(mock_run, tmp_path):
-    """Verify splice_topic_segments passes video_codec down to subsegment cut commands."""
+    """Verify splice_topic_segments forwards video_codec into single-pass command."""
     video = str(tmp_path / "input.mp4")
     out = str(tmp_path / "output.mp4")
     segments = [(1.0, 5.0), (12.0, 20.0)]
 
     splice_topic_segments(video, segments, out, temp_dir=str(tmp_path), video_codec="h264_nvenc")
-    cut_calls = mock_run.call_args_list[:-1]
-    assert len(cut_calls) == 2
-    for call in cut_calls:
-        cmd = call[0][0]
-        assert "-c:v" in cmd
-        assert cmd[cmd.index("-c:v") + 1] == "h264_nvenc"
+    assert mock_run.call_count == 1
+    cmd = mock_run.call_args[0][0]
+    assert "-c:v" in cmd
+    assert cmd[cmd.index("-c:v") + 1] == "h264_nvenc"
 
 
 def test_build_ffmpeg_cut_command_custom_nvenc_preset():
@@ -118,7 +124,7 @@ def test_build_ffmpeg_cut_command_default_fallback():
 
 @patch("subprocess.run")
 def test_splice_topic_segments_forwards_custom_preset_and_codec(mock_run, tmp_path):
-    """Verify splice_topic_segments passes custom preset and video_codec to subcuts."""
+    """Verify splice_topic_segments forwards custom preset and video_codec in single pass."""
     video = str(tmp_path / "input.mp4")
     out = str(tmp_path / "output.mp4")
     segments = [(1.0, 5.0), (12.0, 20.0)]
@@ -129,19 +135,16 @@ def test_splice_topic_segments_forwards_custom_preset_and_codec(mock_run, tmp_pa
         video_codec="h264_nvenc",
         preset="p5"
     )
-    cut_calls = mock_run.call_args_list[:-1]
-    assert len(cut_calls) == 2
-    for call in cut_calls:
-        cmd = call[0][0]
-        assert "-c:v" in cmd
-        assert cmd[cmd.index("-c:v") + 1] == "h264_nvenc"
-        assert "-preset" in cmd
-        assert cmd[cmd.index("-preset") + 1] == "p5"
-
-    # Concat call should copy stream
-    concat_call = mock_run.call_args_list[-1][0][0]
-    assert "-c" in concat_call
-    assert concat_call[concat_call.index("-c") + 1] == "copy"
+    assert mock_run.call_count == 1
+    cmd = mock_run.call_args[0][0]
+    assert "-filter_complex" in cmd
+    assert "concat=n=2:v=1:a=1" in cmd[cmd.index("-filter_complex") + 1]
+    assert "-c:v" in cmd
+    assert cmd[cmd.index("-c:v") + 1] == "h264_nvenc"
+    assert "-preset" in cmd
+    assert cmd[cmd.index("-preset") + 1] == "p5"
+    assert "-c:a" in cmd
+    assert cmd[cmd.index("-c:a") + 1] == "aac"
 
 
 @patch("subprocess.run")
@@ -400,4 +403,163 @@ def test_normalize_splice_intervals_shortfall_and_cold_open_extension():
         max_duration=90.0,
     )
     assert split == [(45.0, 50.0), (40.0, 45.0), (50.0, 60.0)]
+
+
+@patch("subprocess.run")
+def test_splice_topic_segments_silent_video_no_audio(mock_run, tmp_path):
+    video = str(tmp_path / "silent.mp4")
+    out = str(tmp_path / "out.mp4")
+    segments = [(1.0, 4.0), (8.0, 12.0)]
+
+    splice_topic_segments(video, segments, out, temp_dir=str(tmp_path), has_audio=False)
+    assert mock_run.call_count == 1
+    cmd = mock_run.call_args[0][0]
+    fg = cmd[cmd.index("-filter_complex") + 1]
+    assert "concat=n=2:v=1:a=0[outv]" in fg
+    assert "[0:a]" not in fg
+    assert "[outa]" not in fg
+    assert "-an" in cmd
+    assert "-c:a" not in cmd
+
+    cut_cmd = build_ffmpeg_cut_command(video, 1.0, 4.0, out, has_audio=False)
+    assert "-an" in cut_cmd
+    assert "-c:a" not in cut_cmd
+
+
+def test_probe_media_stream_info_mock_and_silent_fallback(tmp_path):
+    missing = str(tmp_path / "missing.mp4")
+    assert probe_media_stream_info(missing)["has_audio"] is True
+
+    real_file = tmp_path / "vid.mp4"
+    real_file.write_bytes(b"0123456789")
+
+    # Mocked non-str stdout falls back safely to has_audio=True
+    with patch("subprocess.run") as mock_run:
+        assert probe_media_stream_info(str(real_file))["has_audio"] is True
+        assert mock_run.call_count == 1
+
+    # Valid ffprobe JSON without audio stream reports has_audio=False and video metadata
+    class _Proc:
+        returncode = 0
+        stdout = '{"streams": [{"codec_type": "video", "width": 1280, "height": 720, "sample_aspect_ratio": "1:1"}]}'
+
+    with patch("subprocess.run", return_value=_Proc()):
+        info = probe_media_stream_info(str(real_file))
+        assert info == {"has_audio": False, "width": 1280, "height": 720, "sar": "1:1"}
+
+
+@patch("subprocess.run")
+def test_splice_topic_segments_chunked_fallback_high_slice_count(mock_run, tmp_path):
+    video = str(tmp_path / "long.mp4")
+    out = str(tmp_path / "out.mp4")
+    segments = [(float(i * 2), float(i * 2 + 1)) for i in range(25)]
+
+    splice_topic_segments(video, segments, out, has_audio=True, max_slices_per_pass=10)
+    # 25 slices with max_slices_per_pass=10 -> 3 chunks + 1 concat = 4 calls
+    assert mock_run.call_count == 4
+    concat_cmd = mock_run.call_args_list[-1][0][0]
+    assert "-f" in concat_cmd and concat_cmd[concat_cmd.index("-f") + 1] == "concat"
+    assert "-c" in concat_cmd and concat_cmd[concat_cmd.index("-c") + 1] == "copy"
+    # Auto-created temp_splice_* directory is cleaned up
+    assert not list(tmp_path.glob("temp_splice_*"))
+
+
+@patch("subprocess.run")
+def test_splice_topic_segments_filter_script_fallback_long_command(mock_run, tmp_path):
+    video = str(tmp_path / "input_source_video.mp4")
+    out = str(tmp_path / "out.mp4")
+    # 250 slices in one pass exceeds the 24000-char command length threshold
+    segments = [(float(i * 2), float(i * 2 + 1)) for i in range(250)]
+
+    splice_topic_segments(video, segments, out, has_audio=True, max_slices_per_pass=300)
+    assert mock_run.call_count == 1
+    cmd = mock_run.call_args[0][0]
+    assert "-filter_complex_script" in cmd
+    assert "-filter_complex" not in cmd
+    assert not list(tmp_path.glob("temp_splice_*"))
+
+
+def test_build_ffmpeg_splice_command_punch_in_zoom():
+    cmd = build_ffmpeg_splice_command(
+        "input.mp4",
+        [(0.0, 2.0), (5.0, 7.0), (10.0, 12.0)],
+        "out.mp4",
+        punch_in_zoom=True,
+        punch_in_scale=1.08,
+        video_width=1920,
+        video_height=1080,
+        video_sar="1:1",
+    )
+    fg = cmd[cmd.index("-filter_complex") + 1]
+    assert "[0:v]trim=duration=2.000,setpts=PTS-STARTPTS,setsar=1/1[v0]" in fg
+    assert "crop=w='trunc(iw/1.0800/2)*2':h='trunc(ih/1.0800/2)*2'" in fg
+    assert "scale=1920:1080:flags=lanczos,setsar=1/1[v1]" in fg
+    assert "[2:v]trim=duration=2.000,setpts=PTS-STARTPTS,setsar=1/1[v2]" in fg
+
+    # Fallback when video_width/height unavailable must never emit scale=None:None
+    cmd_no_dims = build_ffmpeg_splice_command(
+        "input.mp4",
+        [(0.0, 2.0), (5.0, 7.0)],
+        "out.mp4",
+        punch_in_zoom=True,
+    )
+    fg_no_dims = cmd_no_dims[cmd_no_dims.index("-filter_complex") + 1]
+    assert "None" not in fg_no_dims
+    assert "setsar=1/1[v1]" in fg_no_dims
+
+
+def test_build_ffmpeg_splice_command_j_cut_clamps_near_zero_and_gap():
+    cmd = build_ffmpeg_splice_command(
+        "input.mp4",
+        [(10.0, 12.0), (0.05, 2.05), (5.0, 7.0)],
+        "out.mp4",
+        j_cut_sec=0.20,
+        l_cut_sec=0.15,
+    )
+    # Cold open second slice s_1=0.05 clamps eff_j_1 <= 0.05 so in_start >= 0.000
+    ss_indices = [idx for idx, tok in enumerate(cmd) if tok == "-ss"]
+    in_starts = [float(cmd[idx + 1]) for idx in ss_indices]
+    assert all(st >= 0.0 for st in in_starts)
+    assert in_starts[1] == pytest.approx(0.0, abs=1e-6)
+
+    fg = cmd[cmd.index("-filter_complex") + 1]
+    assert "concat=n=3:v=1:a=0[outv]" in fg
+    assert "adelay=0:all=1" not in fg
+    assert "adelay=" in fg
+    assert "amix=inputs=3:duration=longest:normalize=0,atrim=duration=6.000,asetpts=PTS-STARTPTS[outa]" in fg
+
+
+def test_cut_segments_forwards_transition_options(tmp_path):
+    from scripts import cut_segments
+
+    project_folder = str(tmp_path)
+    (tmp_path / "input.mp4").write_bytes(b"dummy")
+    segments_data = {
+        "segments": [
+            {
+                "title": "Styled Clip",
+                "score": 90,
+                "start_time": 0.0,
+                "duration": 10.0,
+                "segments_to_splice": [(0.0, 5.0), (10.0, 15.0)],
+                "punch_in_zoom": True,
+                "j_cut_sec": 0.15,
+            }
+        ]
+    }
+    with patch("scripts.cut_segments.check_nvenc_support", return_value=False), \
+         patch("scripts.smart_clipping.splice_topic_segments") as mock_splice, \
+         patch("scripts.cut_json.cut_json_transcript"):
+        cut_segments.cut(
+            segments_data,
+            project_folder=project_folder,
+            skip_video=False,
+            audio_fade_ms=25.0,
+        )
+        mock_splice.assert_called_once()
+        _, kwargs = mock_splice.call_args
+        assert kwargs["audio_fade_ms"] == 25.0
+        assert kwargs["punch_in_zoom"] is True
+        assert kwargs["j_cut_sec"] == 0.15
+        assert "l_cut_sec" not in kwargs
 

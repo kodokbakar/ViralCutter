@@ -2,6 +2,9 @@ import os
 import re
 import json
 import math
+import shutil
+import statistics
+import tempfile
 import subprocess
 import concurrent.futures
 from typing import List, Dict, Tuple, Optional, Any
@@ -433,17 +436,75 @@ def normalize_splice_intervals(
 
     return [(round(s, 3), round(e, 3)) for s, e in result if e > s]
 
+def _resolve_rms_curve_for_guard(
+    audio_path: Optional[str],
+    rms_curve: Optional[Tuple[List[float], float]],
+) -> Tuple[List[float], float]:
+    if rms_curve is not None:
+        vals, csec = rms_curve
+        return list(vals or []), float(csec or 0.1)
+    if not audio_path or not os.path.exists(audio_path):
+        return [], 0.1
+    try:
+        if os.path.getsize(audio_path) <= 1000:
+            return [], 0.1
+    except OSError:
+        return [], 0.1
+    try:
+        from scripts import gaming_audio_detector
+        wav_arg = audio_path if str(audio_path).lower().endswith(".wav") else None
+        rms_vals, _, _ = gaming_audio_detector.extract_audio_rms_curve(
+            video_path=audio_path,
+            chunk_sec=0.1,
+            audio_path=wav_arg,
+            use_cache=False,
+        )
+        return list(rms_vals or []), 0.1
+    except Exception:
+        return [], 0.1
+
+
+def _gap_has_audible_energy(
+    rms_values: List[float],
+    chunk_sec: float,
+    cut_start: float,
+    cut_end: float,
+    speech_ref_rms: float,
+    energy_ratio_threshold: float,
+    min_abs_rms: float,
+    min_burst_frames: int,
+) -> bool:
+    if not rms_values or chunk_sec <= 0.0 or cut_end <= cut_start:
+        return False
+    g0 = max(0, int(cut_start / chunk_sec))
+    g1 = min(len(rms_values), int(math.ceil(cut_end / chunk_sec)))
+    gap_frames = rms_values[g0:g1]
+    if not gap_frames:
+        return False
+    thresh = max(float(min_abs_rms), float(speech_ref_rms) * float(energy_ratio_threshold))
+    needed = min(max(1, int(min_burst_frames)), len(gap_frames))
+    burst_count = sum(1 for v in gap_frames if float(v) >= thresh)
+    return burst_count >= needed
+
+
 def remove_dead_air_from_segment(
     start_time: float,
     end_time: float,
     words: List[Dict[str, Any]],
     silence_threshold: float = 0.6,
     pad: float = 0.08,
-    min_slice_duration: float = 0.3
+    min_slice_duration: float = 0.3,
+    target_pause: float = 0.18,
+    audio_path: Optional[str] = None,
+    rms_curve: Optional[Tuple[List[float], float]] = None,
+    energy_ratio_threshold: float = 0.18,
+    min_abs_rms: float = 150.0,
+    min_burst_frames: int = 2,
 ) -> List[Tuple[float, float]]:
     """
     Detects awkward speech pauses (> silence_threshold seconds) between consecutive words
-    and splits the segment into active speech slices, cutting out the dead air.
+    and compresses them to a natural target_pause (default 0.18s), optionally preserving
+    gaps with audible non-speech energy (laughter, sighs, music) via RMS curve guard.
     """
     if not words or end_time <= start_time:
         return [(round(float(start_time), 3), round(float(end_time), 3))]
@@ -457,6 +518,27 @@ def remove_dead_air_from_segment(
     if len(seg_words) < 2:
         return [(round(float(start_time), 3), round(float(end_time), 3))]
 
+    if abs(float(pad) - 0.08) > 1e-9 and abs(float(target_pause) - 0.18) <= 1e-9:
+        half_pause = max(0.0, float(pad))
+    else:
+        half_pause = max(0.0, float(target_pause) / 2.0)
+
+    min_split_gap = max(float(silence_threshold), 2.0 * half_pause)
+
+    rms_values, chunk_sec = _resolve_rms_curve_for_guard(audio_path, rms_curve)
+    speech_ref_rms = 0.0
+    if rms_values and chunk_sec > 0.0:
+        speech_frames: List[float] = []
+        for w in seg_words:
+            w0 = max(0, int(float(w["start"]) / chunk_sec))
+            w1 = min(len(rms_values), int(math.ceil(float(w["end"]) / chunk_sec)))
+            if w1 > w0:
+                speech_frames.extend(float(v) for v in rms_values[w0:w1])
+        if speech_frames:
+            speech_ref_rms = float(statistics.median(speech_frames))
+        else:
+            speech_ref_rms = sum(float(v) for v in rms_values) / len(rms_values)
+
     slices = []
     current_slice_start = float(start_time)
 
@@ -468,11 +550,25 @@ def remove_dead_air_from_segment(
         next_start = float(w_next["start"])
         gap = next_start - curr_end
 
-        if gap > silence_threshold:
-            slice_end = min(float(end_time), round(curr_end + pad, 3))
+        if gap > min_split_gap:
+            cut_start = round(curr_end + half_pause, 3)
+            cut_end = round(next_start - half_pause, 3)
+            if rms_values and _gap_has_audible_energy(
+                rms_values=rms_values,
+                chunk_sec=chunk_sec,
+                cut_start=cut_start,
+                cut_end=cut_end,
+                speech_ref_rms=speech_ref_rms,
+                energy_ratio_threshold=energy_ratio_threshold,
+                min_abs_rms=min_abs_rms,
+                min_burst_frames=min_burst_frames,
+            ):
+                continue
+
+            slice_end = min(float(end_time), cut_start)
             if slice_end > current_slice_start + min_slice_duration:
                 slices.append((current_slice_start, slice_end))
-            current_slice_start = max(float(start_time), round(next_start - pad, 3))
+            current_slice_start = max(float(start_time), cut_end)
 
     final_end = float(end_time)
     if final_end > current_slice_start + min_slice_duration:
@@ -1133,6 +1229,102 @@ def extract_audio_for_transcription(video_path: str, output_wav: str) -> str:
     subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return output_wav
 
+def _build_video_codec_args(
+    video_codec: Optional[str] = None,
+    preset: Optional[str] = None,
+    include_pix_fmt: bool = False,
+) -> List[str]:
+    if video_codec == "h264_nvenc":
+        args = [
+            "-c:v", "h264_nvenc",
+            "-preset", preset or "p1",
+            "-b:v", "5M",
+        ]
+    else:
+        args = [
+            "-c:v", video_codec or "libx264",
+            "-preset", preset or "fast",
+            "-crf", "18",
+        ]
+    if include_pix_fmt:
+        args.extend(["-pix_fmt", "yuv420p"])
+    return args
+
+
+def probe_media_stream_info(video_path: str) -> Dict[str, Any]:
+    """
+    Probes stream metadata (has_audio, width, height, sar) using ffprobe.
+    Falls back safely to has_audio=True when file is missing/dummy or ffprobe is mocked.
+    """
+    info: Dict[str, Any] = {
+        "has_audio": True,
+        "width": None,
+        "height": None,
+        "sar": None,
+    }
+    if not video_path or not os.path.exists(video_path):
+        return info
+    try:
+        if os.path.getsize(video_path) <= 0:
+            return info
+    except OSError:
+        return info
+
+    cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-show_entries", "stream=codec_type,width,height,sample_aspect_ratio",
+        "-of", "json",
+        video_path,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except Exception:
+        return info
+
+    if getattr(proc, "returncode", None) != 0:
+        return info
+
+    stdout = getattr(proc, "stdout", None)
+    if not isinstance(stdout, str) or not stdout.strip():
+        return info
+
+    try:
+        data = json.loads(stdout)
+    except Exception:
+        return info
+
+    streams = data.get("streams") if isinstance(data, dict) else None
+    if not isinstance(streams, list) or not streams:
+        return info
+
+    info["has_audio"] = any(
+        isinstance(s, dict) and s.get("codec_type") == "audio"
+        for s in streams
+    )
+    for s in streams:
+        if not isinstance(s, dict) or s.get("codec_type") != "video":
+            continue
+        w = s.get("width")
+        h = s.get("height")
+        sar = s.get("sample_aspect_ratio")
+        if isinstance(w, int) and w > 0:
+            info["width"] = w
+        if isinstance(h, int) and h > 0:
+            info["height"] = h
+        if isinstance(sar, str) and sar.strip() and sar not in ("0:1", "N/A"):
+            info["sar"] = sar.strip()
+        break
+
+    return info
+
+
 def build_ffmpeg_cut_command(
     video_path: str,
     start: float,
@@ -1140,6 +1332,7 @@ def build_ffmpeg_cut_command(
     output_path: str,
     video_codec: Optional[str] = None,
     preset: Optional[str] = None,
+    has_audio: bool = True,
 ) -> List[str]:
     """
     Builds FFmpeg command to cut a segment accurately with re-encoding to avoid keyframe offset.
@@ -1150,25 +1343,200 @@ def build_ffmpeg_cut_command(
         "-to", f"{float(end):.3f}",
         "-i", video_path,
     ]
-    if video_codec == "h264_nvenc":
+    cmd.extend(_build_video_codec_args(video_codec=video_codec, preset=preset, include_pix_fmt=False))
+    if has_audio:
         cmd.extend([
-            "-c:v", "h264_nvenc",
-            "-preset", preset or "p1",
-            "-b:v", "5M",
+            "-c:a", "aac",
+            "-b:a", "192k",
         ])
     else:
-        cmd.extend([
-            "-c:v", video_codec or "libx264",
-            "-preset", preset or "fast",
-            "-crf", "18",
-        ])
+        cmd.append("-an")
     cmd.extend([
-        "-c:a", "aac",
-        "-b:a", "192k",
         "-avoid_negative_ts", "make_zero",
-        output_path
+        output_path,
     ])
     return cmd
+
+
+def _compute_jl_offsets(
+    valid_segs: List[Tuple[float, float]],
+    has_audio: bool,
+    j_cut_sec: float,
+    l_cut_sec: float,
+    media_duration: Optional[float],
+) -> Tuple[List[float], List[float]]:
+    n = len(valid_segs)
+    eff_js = [0.0] * n
+    eff_ls = [0.0] * n
+    if not has_audio or n <= 1:
+        return eff_js, eff_ls
+
+    j_req = max(0.0, float(j_cut_sec or 0.0))
+    l_req = max(0.0, float(l_cut_sec or 0.0))
+    durations = [e - s for s, e in valid_segs]
+
+    for i, (s_i, e_i) in enumerate(valid_segs):
+        l_i = durations[i]
+        if j_req > 0.0 and i > 0:
+            _, prev_e = valid_segs[i - 1]
+            l_prev = durations[i - 1]
+            max_j = min(j_req, s_i, l_i * 0.25, l_prev * 0.25)
+            if s_i >= prev_e:
+                max_j = min(max_j, s_i - prev_e)
+            eff_j = round(max(0.0, max_j), 3)
+            if eff_j >= 0.02:
+                eff_js[i] = eff_j
+
+        if l_req > 0.0 and i < n - 1:
+            next_s, _ = valid_segs[i + 1]
+            l_next = durations[i + 1]
+            max_l = min(l_req, l_i * 0.25, l_next * 0.25)
+            if next_s >= e_i:
+                max_l = min(max_l, next_s - e_i)
+            if media_duration is not None and media_duration > 0:
+                max_l = min(max_l, max(0.0, float(media_duration) - e_i))
+            eff_l = round(max(0.0, max_l), 3)
+            if eff_l >= 0.02:
+                eff_ls[i] = eff_l
+
+    return eff_js, eff_ls
+
+
+def build_ffmpeg_splice_command(
+    video_path: str,
+    segments: List[Tuple[float, float]],
+    output_path: str,
+    video_codec: Optional[str] = None,
+    preset: Optional[str] = None,
+    has_audio: bool = True,
+    audio_fade_ms: float = 20.0,
+    punch_in_zoom: bool = False,
+    punch_in_scale: float = 1.08,
+    j_cut_sec: float = 0.0,
+    l_cut_sec: float = 0.0,
+    video_width: Optional[int] = None,
+    video_height: Optional[int] = None,
+    video_sar: Optional[str] = None,
+    slice_index_offset: int = 0,
+    filter_script_path: Optional[str] = None,
+    media_duration: Optional[float] = None,
+) -> List[str]:
+    """
+    Builds a single-pass FFmpeg filter_complex command to splice multiple segments
+    with optional micro audio fades, alternating punch-in zoom, and J/L audio cuts
+    while preserving exact sum(e - s) output duration.
+    """
+    valid_segs = [(float(s), float(e)) for s, e in segments if float(e) > float(s)]
+    if not valid_segs:
+        raise ValueError("All segments have zero or invalid duration.")
+
+    n = len(valid_segs)
+    durations = [e - s for s, e in valid_segs]
+    total_dur = sum(durations)
+
+    t_starts: List[float] = []
+    acc = 0.0
+    for d in durations:
+        t_starts.append(acc)
+        acc += d
+
+    eff_js, eff_ls = _compute_jl_offsets(valid_segs, has_audio, j_cut_sec, l_cut_sec, media_duration)
+    use_jl_mix = has_audio and any(ej > 0.0 or el > 0.0 for ej, el in zip(eff_js, eff_ls))
+
+    fade_ms = max(0.0, float(audio_fade_ms or 0.0))
+    z = max(1.0, min(1.35, float(punch_in_scale or 1.08)))
+    sar_expr = (video_sar or "1:1").replace(":", "/")
+    has_dims = bool(video_width and video_height and int(video_width) > 0 and int(video_height) > 0)
+
+    cmd: List[str] = ["ffmpeg", "-y"]
+    filter_parts: List[str] = []
+
+    for i, (s_i, e_i) in enumerate(valid_segs):
+        l_i = durations[i]
+        eff_j = eff_js[i]
+        eff_l = eff_ls[i]
+
+        in_start = round(max(0.0, s_i - eff_j), 3)
+        in_end = round(e_i + eff_l, 3)
+        in_dur = round(max(0.001, in_end - in_start), 3)
+
+        cmd.extend(["-ss", f"{in_start:.3f}", "-t", f"{in_dur:.3f}", "-i", video_path])
+
+        v_start = round(max(0.0, s_i - in_start), 3)
+        if v_start > 0.0:
+            v_chain = f"[{i}:v]trim=start={v_start:.3f}:duration={l_i:.3f},setpts=PTS-STARTPTS"
+        else:
+            v_chain = f"[{i}:v]trim=duration={l_i:.3f},setpts=PTS-STARTPTS"
+
+        if punch_in_zoom:
+            is_odd = ((slice_index_offset + i) % 2) == 1
+            if is_odd and z > 1.001 and has_dims:
+                v_chain += (
+                    f",crop=w='trunc(iw/{z:.4f}/2)*2':h='trunc(ih/{z:.4f}/2)*2'"
+                    f":x='(iw-ow)/2':y='(ih-oh)/2'"
+                    f",scale={int(video_width)}:{int(video_height)}:flags=lanczos"
+                )
+            v_chain += f",setsar={sar_expr}"
+
+        filter_parts.append(f"{v_chain}[v{i}]")
+
+        if has_audio:
+            a_dur = in_dur
+            a_chain = f"[{i}:a]atrim=duration={a_dur:.3f},asetpts=PTS-STARTPTS"
+            fade_s = round(min(fade_ms / 1000.0, a_dur * 0.25), 3) if fade_ms > 0.0 else 0.0
+            if fade_s >= 0.005:
+                if i > 0 or eff_j > 0.0:
+                    a_chain += f",afade=t=in:st=0:d={fade_s:.3f}:curve=qsin"
+                if i < n - 1 or eff_l > 0.0:
+                    fade_out_st = max(0.0, round(a_dur - fade_s, 3))
+                    a_chain += f",afade=t=out:st={fade_out_st:.3f}:d={fade_s:.3f}:curve=qsin"
+
+            if use_jl_mix:
+                delay_ms = max(0, round((t_starts[i] - eff_j) * 1000.0))
+                if delay_ms > 0:
+                    a_chain += f",adelay={delay_ms}:all=1"
+
+            filter_parts.append(f"{a_chain}[a{i}]")
+
+    if not has_audio:
+        v_inputs = "".join(f"[v{i}]" for i in range(n))
+        filter_parts.append(f"{v_inputs}concat=n={n}:v=1:a=0[outv]")
+    elif use_jl_mix:
+        v_inputs = "".join(f"[v{i}]" for i in range(n))
+        a_inputs = "".join(f"[a{i}]" for i in range(n))
+        filter_parts.append(f"{v_inputs}concat=n={n}:v=1:a=0[outv]")
+        filter_parts.append(
+            f"{a_inputs}amix=inputs={n}:duration=longest:normalize=0"
+            f",atrim=duration={total_dur:.3f},asetpts=PTS-STARTPTS[outa]"
+        )
+    else:
+        av_inputs = "".join(f"[v{i}][a{i}]" for i in range(n))
+        filter_parts.append(f"{av_inputs}concat=n={n}:v=1:a=1[outv][outa]")
+
+    filter_complex_str = ";".join(filter_parts)
+    if filter_script_path:
+        script_dir = os.path.dirname(os.path.abspath(filter_script_path))
+        if script_dir:
+            os.makedirs(script_dir, exist_ok=True)
+        with open(filter_script_path, "w", encoding="utf-8") as f:
+            f.write(filter_complex_str)
+        cmd.extend(["-filter_complex_script", filter_script_path])
+    else:
+        cmd.extend(["-filter_complex", filter_complex_str])
+
+    cmd.extend(["-map", "[outv]"])
+    if has_audio:
+        cmd.extend(["-map", "[outa]"])
+
+    cmd.extend(_build_video_codec_args(video_codec=video_codec, preset=preset, include_pix_fmt=True))
+    if has_audio:
+        cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+    else:
+        cmd.append("-an")
+
+    cmd.extend(["-movflags", "+faststart", output_path])
+    return cmd
+
 
 def splice_topic_segments(
     video_path: str,
@@ -1177,13 +1545,20 @@ def splice_topic_segments(
     temp_dir: Optional[str] = None,
     video_codec: Optional[str] = None,
     preset: Optional[str] = None,
+    audio_fade_ms: float = 20.0,
+    punch_in_zoom: bool = False,
+    punch_in_scale: float = 1.08,
+    j_cut_sec: float = 0.0,
+    l_cut_sec: float = 0.0,
+    has_audio: Optional[bool] = None,
+    max_slices_per_pass: int = 20,
 ) -> str:
     """
     Extracts sub-segments and splices them into one video file.
     If single segment, cuts directly to output_path.
-    If multiple segments, cuts each and concats losslessly via concat demuxer.
+    If multiple segments, executes a single-pass FFmpeg filter_complex graph
+    (with chunked fallback for very high slice counts and script fallback for long commands).
     """
-    import shutil
     if not segments:
         raise ValueError("No segments provided for splicing.")
 
@@ -1191,51 +1566,139 @@ def splice_topic_segments(
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
 
-    valid_segs = [(s, e) for s, e in segments if e > s]
+    valid_segs = [(float(s), float(e)) for s, e in segments if float(e) > float(s)]
     if not valid_segs:
         raise ValueError("All segments have zero or invalid duration.")
+
+    stream_info: Optional[Dict[str, Any]] = None
+    if has_audio is None or (punch_in_zoom and len(valid_segs) > 1):
+        stream_info = probe_media_stream_info(video_path)
+
+    resolved_has_audio = bool(has_audio) if has_audio is not None else bool(stream_info["has_audio"])
 
     if len(valid_segs) == 1:
         s, e = valid_segs[0]
         cmd = build_ffmpeg_cut_command(
-            video_path, s, e, output_path, video_codec=video_codec, preset=preset
+            video_path,
+            s,
+            e,
+            output_path,
+            video_codec=video_codec,
+            preset=preset,
+            has_audio=resolved_has_audio,
         )
         subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         return output_path
 
-    cleanup_temp = False
-    if not temp_dir:
-        temp_dir = os.path.join(out_dir or ".", "temp_splice")
-        cleanup_temp = True
-    os.makedirs(temp_dir, exist_ok=True)
+    video_width = stream_info.get("width") if stream_info else None
+    video_height = stream_info.get("height") if stream_info else None
+    video_sar = stream_info.get("sar") if stream_info else None
 
-    sub_files = []
-    try:
-        for idx, (s, e) in enumerate(valid_segs):
-            sub_path = os.path.join(temp_dir, f"subseg_{idx:03d}.mp4")
-            cmd = build_ffmpeg_cut_command(
-                video_path, s, e, sub_path, video_codec=video_codec, preset=preset
+    chunk_limit = max(2, int(max_slices_per_pass or 20))
+
+    created_temp_files: List[str] = []
+    cleanup_temp_dir = False
+    work_temp_dir = temp_dir
+
+    def _ensure_temp_dir() -> str:
+        nonlocal work_temp_dir, cleanup_temp_dir
+        if not work_temp_dir:
+            work_temp_dir = tempfile.mkdtemp(prefix="temp_splice_", dir=out_dir or ".")
+            cleanup_temp_dir = True
+        else:
+            os.makedirs(work_temp_dir, exist_ok=True)
+        return work_temp_dir
+
+    def _run_splice_cmd(
+        chunk_segs: List[Tuple[float, float]],
+        chunk_out: str,
+        slice_offset: int,
+        script_name: str,
+    ) -> None:
+        cmd = build_ffmpeg_splice_command(
+            video_path=video_path,
+            segments=chunk_segs,
+            output_path=chunk_out,
+            video_codec=video_codec,
+            preset=preset,
+            has_audio=resolved_has_audio,
+            audio_fade_ms=audio_fade_ms,
+            punch_in_zoom=punch_in_zoom,
+            punch_in_scale=punch_in_scale,
+            j_cut_sec=j_cut_sec,
+            l_cut_sec=l_cut_sec,
+            video_width=video_width,
+            video_height=video_height,
+            video_sar=video_sar,
+            slice_index_offset=slice_offset,
+        )
+        est_cmd_len = sum(len(str(arg)) + 1 for arg in cmd)
+        if est_cmd_len > 24000:
+            tdir = _ensure_temp_dir()
+            script_path = os.path.join(tdir, script_name)
+            created_temp_files.append(script_path)
+            cmd = build_ffmpeg_splice_command(
+                video_path=video_path,
+                segments=chunk_segs,
+                output_path=chunk_out,
+                video_codec=video_codec,
+                preset=preset,
+                has_audio=resolved_has_audio,
+                audio_fade_ms=audio_fade_ms,
+                punch_in_zoom=punch_in_zoom,
+                punch_in_scale=punch_in_scale,
+                j_cut_sec=j_cut_sec,
+                l_cut_sec=l_cut_sec,
+                video_width=video_width,
+                video_height=video_height,
+                video_sar=video_sar,
+                slice_index_offset=slice_offset,
+                filter_script_path=script_path,
             )
-            subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            sub_files.append(sub_path)
+        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-        concat_list_path = os.path.join(temp_dir, "concat_list.txt")
-        with open(concat_list_path, "w", encoding="utf-8") as f:
-            for p in sub_files:
-                f.write(f"file '{os.path.abspath(p)}'\n")
+    try:
+        if len(valid_segs) <= chunk_limit:
+            _run_splice_cmd(valid_segs, output_path, 0, "splice_filter.ffscript")
+        else:
+            tdir = _ensure_temp_dir()
+            chunk_files: List[str] = []
+            for chunk_idx, start_idx in enumerate(range(0, len(valid_segs), chunk_limit)):
+                chunk_segs = valid_segs[start_idx : start_idx + chunk_limit]
+                chunk_path = os.path.join(tdir, f"chunk_{chunk_idx:03d}.mp4")
+                created_temp_files.append(chunk_path)
+                _run_splice_cmd(
+                    chunk_segs,
+                    chunk_path,
+                    start_idx,
+                    f"splice_filter_{chunk_idx:03d}.ffscript",
+                )
+                chunk_files.append(chunk_path)
 
-        concat_cmd = [
-            "ffmpeg", "-y",
-            "-f", "concat",
-            "-safe", "0",
-            "-i", concat_list_path,
-            "-c", "copy",
-            output_path
-        ]
-        subprocess.run(concat_cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            concat_list_path = os.path.join(tdir, "concat_list.txt")
+            created_temp_files.append(concat_list_path)
+            with open(concat_list_path, "w", encoding="utf-8") as f:
+                for p in chunk_files:
+                    f.write(f"file '{os.path.abspath(p)}'\n")
+
+            concat_cmd = [
+                "ffmpeg", "-y",
+                "-f", "concat",
+                "-safe", "0",
+                "-i", concat_list_path,
+                "-c", "copy",
+                output_path,
+            ]
+            subprocess.run(concat_cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     finally:
-        if cleanup_temp and os.path.exists(temp_dir):
-            shutil.rmtree(temp_dir, ignore_errors=True)
+        for fpath in created_temp_files:
+            if os.path.exists(fpath):
+                try:
+                    os.remove(fpath)
+                except OSError:
+                    pass
+        if cleanup_temp_dir and work_temp_dir and os.path.exists(work_temp_dir):
+            shutil.rmtree(work_temp_dir, ignore_errors=True)
 
     return output_path
 
@@ -1269,6 +1732,14 @@ def run_smart_clipping_pipeline(
     render_clips: bool = False,
     viral_mode: bool = True,
     themes: Optional[str] = None,
+    target_pause: float = 0.18,
+    audio_energy_guard: bool = True,
+    audio_path: Optional[str] = None,
+    audio_fade_ms: float = 20.0,
+    punch_in_zoom: bool = False,
+    punch_in_scale: float = 1.08,
+    j_cut_sec: float = 0.0,
+    l_cut_sec: float = 0.0,
 ) -> Dict[str, Any]:
     """
     End-to-end automated smart clipping pipeline:
@@ -1402,6 +1873,45 @@ def run_smart_clipping_pipeline(
     clips_folder = os.path.join(project_folder, "smart_clips")
     os.makedirs(clips_folder, exist_ok=True)
 
+    rms_curve: Optional[Tuple[List[float], float]] = None
+    if remove_dead_air and words and audio_energy_guard:
+        candidate_audio = None
+        default_wav = os.path.join(project_folder, "audio_16k.wav")
+        for cand in (audio_path, default_wav, input_video):
+            if cand and os.path.exists(cand):
+                try:
+                    if os.path.getsize(cand) > 1000:
+                        candidate_audio = cand
+                        break
+                except OSError:
+                    continue
+        if candidate_audio:
+            try:
+                from scripts import gaming_audio_detector
+                wav_arg = candidate_audio if str(candidate_audio).lower().endswith(".wav") else None
+                rms_vals, _, _ = gaming_audio_detector.extract_audio_rms_curve(
+                    video_path=candidate_audio,
+                    chunk_sec=0.1,
+                    audio_path=wav_arg,
+                    project_folder=project_folder,
+                )
+                if rms_vals:
+                    rms_curve = (rms_vals, 0.1)
+            except Exception as e:
+                print(f"[SMART-CLIPPING] Warning: audio energy guard unavailable ({e}); using transcript pauses only.")
+
+    splice_transition_opts: Dict[str, Any] = {}
+    if abs(float(audio_fade_ms) - 20.0) > 1e-6:
+        splice_transition_opts["audio_fade_ms"] = float(audio_fade_ms)
+    if punch_in_zoom:
+        splice_transition_opts["punch_in_zoom"] = True
+    if abs(float(punch_in_scale) - 1.08) > 1e-6:
+        splice_transition_opts["punch_in_scale"] = float(punch_in_scale)
+    if float(j_cut_sec or 0.0) > 0.0:
+        splice_transition_opts["j_cut_sec"] = float(j_cut_sec)
+    if float(l_cut_sec or 0.0) > 0.0:
+        splice_transition_opts["l_cut_sec"] = float(l_cut_sec)
+
     viral_segments_list = []
     for idx, topic in enumerate(topics):
         snapped_topic = snap_narrative_topic_segments(topic, words, margin=snap_margin)
@@ -1442,7 +1952,14 @@ def run_smart_clipping_pipeline(
         pre_normalized_slices: List[Tuple[float, float]] = []
         for s, e in raw_subsegs:
             if remove_dead_air and words:
-                slices = remove_dead_air_from_segment(s, e, words, silence_threshold=silence_threshold)
+                slices = remove_dead_air_from_segment(
+                    s,
+                    e,
+                    words,
+                    silence_threshold=silence_threshold,
+                    target_pause=target_pause,
+                    rms_curve=rms_curve,
+                )
                 pre_normalized_slices.extend(slices)
             else:
                 pre_normalized_slices.append((s, e))
@@ -1491,7 +2008,16 @@ def run_smart_clipping_pipeline(
         if render_clips and os.path.exists(input_video) and segments_to_splice:
             print(f"[SMART-CLIPPING] Splicing topic {clip_num}/{len(topics)}: '{title}' ({len(segments_to_splice)} parts)...")
             try:
-                splice_topic_segments(input_video, segments_to_splice, output_clip_path)
+                splice_topic_segments(
+                    input_video,
+                    segments_to_splice,
+                    output_clip_path,
+                    audio_fade_ms=audio_fade_ms,
+                    punch_in_zoom=punch_in_zoom,
+                    punch_in_scale=punch_in_scale,
+                    j_cut_sec=j_cut_sec,
+                    l_cut_sec=l_cut_sec,
+                )
             except Exception as e:
                 print(f"[SMART-CLIPPING] Error splicing clip {clip_num}: {e}")
         earliest_start = min(s for s, e in segments_to_splice)
@@ -1514,7 +2040,7 @@ def run_smart_clipping_pipeline(
         except Exception:
             clean_hook = str(snapped_topic.get("hook_title") or title or "VIRAL HOOK").strip().upper()
 
-        viral_segments_list.append({
+        seg_entry = {
             "title": title,
             "hook_title": clean_hook,
             "score": final_score,
@@ -1532,7 +2058,10 @@ def run_smart_clipping_pipeline(
             "smart_clip_path": output_clip_path,
             "broll_items": final_broll,
             "segments_to_splice": segments_to_splice,
-        })
+        }
+        if splice_transition_opts:
+            seg_entry.update(splice_transition_opts)
+        viral_segments_list.append(seg_entry)
 
     if not viral_segments_list:
         print("[SMART-CLIPPING] Warning: All extracted topics produced empty splice intervals. Using segment fallbacks.")
