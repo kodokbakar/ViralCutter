@@ -111,14 +111,28 @@ def test_process_segments_widened_lookup_accuracy():
 
 def test_schema_pruning_in_prompts():
     prompt = build_narrative_prompt("sample transcript", target_min=15, target_max=60, num_topics=2)
-    # The prompt should not contain the verbose rubric schema keys in the example output
-    assert '"hook_strength"' not in prompt
-    assert '"retention_flow"' not in prompt
-    assert '"shareability"' not in prompt
-    # But it must retain core fields
+    # Issue #31 requires rubric JSON schema parity in build_narrative_prompt by default
+    assert '"rubric"' in prompt
+    assert '"hook_strength"' in prompt
+    assert '"retention_flow"' in prompt
+    assert '"emotional_resonance"' in prompt
+    assert '"shareability"' in prompt
+    assert '"verdict"' in prompt
+    # And it must retain core fields
     assert '"score"' in prompt
     assert '"title"' in prompt
     assert '"segments"' in prompt
+
+    pruned_prompt = build_narrative_prompt(
+        "sample transcript",
+        target_min=15,
+        target_max=60,
+        num_topics=2,
+        include_rubric=False,
+    )
+    assert '"hook_strength"' not in pruned_prompt
+    assert '"retention_flow"' not in pruned_prompt
+    assert '"shareability"' not in pruned_prompt
 
 
 def test_process_segments_hydrates_omitted_rubric():
