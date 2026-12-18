@@ -29,6 +29,7 @@
 | `issue-27` | Fix subtitle early desync in podcast mode (`smart_clipping=false`) due to keyframe snapping | developer / tester / reviewer / integrator | `fix/issue-27` (cleaned) | `DONE` | Commits `d269ff8`, `45cadaf`, merged into `main` (`a222ac8`); Tester PASS (14 mocked `unittest` + `py_compile`), Reviewer APPROVE; Colab E2E/full `pytest` deferred |
 | `issue-28` | Fix raw `.aac` extraction and forced `-r fps` A/V drift in `edit_video.py` | developer / tester / reviewer / integrator | `fix/issue-28` (cleaned) | `DONE` | Commits `d27acd1`, `f11cf6f`, `53af060`, merged into `main` (`e9bcf64`); Tester PASS & Reviewer APPROVE; 59 targeted `pytest` + synthetic `ffmpeg` A/V & VFR checks passed; Colab full E2E deferred |
 | `issue-29` | Fix `gap_limit` clamping pulling word `start_sec` backwards in `adjust_subtitles.py` | developer / tester / reviewer / integrator | `fix/issue-29` (cleaned) | `DONE` | Commits `7a6395f`, `2ad8ea1`, merged into `main` (`a234f7c`); Tester PASS & Reviewer APPROVE; 56 subtitle + 33 sync `pytest` passed on `main` (20 hook header passed pre-merge); Colab E2E deferred |
+| `issue-31` | Harden splice narrative validation, `refine_segments` compatibility, and clause-aware snapping | developer / tester / reviewer (Swarm) | `feat/issue-31` / `.worktrees/issue-31` | `WIP` | Commits `1171011`, `a357a24`, `d73078a`; Tester PASS (`122 passed, 2 subtests`) & Reviewer APPROVE; awaiting human merge approval |
 
 Status: `TODO` · `WIP` · `BLOCKED` · `DONE`
 
