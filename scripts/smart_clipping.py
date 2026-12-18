@@ -321,10 +321,22 @@ def normalize_splice_intervals(
         return []
 
     clamped: List[Tuple[float, float]] = []
-    for raw_s, raw_e in intervals:
-        s = max(0.0, float(raw_s))
-        e = float(raw_e)
-        if max_media_end is not None:
+    for item in intervals:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        raw_s, raw_e = item
+        if isinstance(raw_s, bool) or isinstance(raw_e, bool):
+            continue
+        try:
+            s_val = float(raw_s)
+            e_val = float(raw_e)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(s_val) and math.isfinite(e_val)):
+            continue
+        s = max(0.0, s_val)
+        e = e_val
+        if max_media_end is not None and math.isfinite(float(max_media_end)):
             e = min(float(max_media_end), e)
         if e > s:
             clamped.append((round(s, 3), round(e, 3)))
