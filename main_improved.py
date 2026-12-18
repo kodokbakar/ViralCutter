@@ -913,6 +913,8 @@ def main():
                             num_segments=num_segments,
                             chunk_size_arg=args.chunk_size,
                             prompt_file_arg=args.prompt_file,
+                            viral_mode=viral_mode,
+                            themes=themes,
                         )
                     else:
                         print(i18n("Creating viral segments using {}...").format(ai_backend.upper()), flush=True)
@@ -979,9 +981,7 @@ def main():
                     post_roll=args.post_roll,
                 )
 
-                viral_segments_file = os.path.join(project_folder, "viral_segments.txt")
-                with open(viral_segments_file, "w", encoding="utf-8") as f:
-                    json.dump(viral_segments, f, indent=4, ensure_ascii=False)
+                save_json.save_viral_segments(viral_segments, project_folder=project_folder)
 
                 print(i18n("Segment timings snapped to sentence boundaries."))
             except Exception as e:

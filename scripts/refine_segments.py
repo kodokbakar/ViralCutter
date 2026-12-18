@@ -255,10 +255,36 @@ def get_segment_bounds(segment):
     return start, end
 
 
+def _get_splice_slices(segment):
+    if not isinstance(segment, dict):
+        return []
+    raw_slices = segment.get("segments_to_splice") or segment.get("sub_segments")
+    if not isinstance(raw_slices, list):
+        return []
+    slices = []
+    for item in raw_slices:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        try:
+            s = float(item[0])
+            e = float(item[1])
+        except (TypeError, ValueError):
+            continue
+        if e > s:
+            slices.append((round(s, 3), round(e, 3)))
+    return slices
+
+
 def set_segment_bounds(segment, start, end):
-    segment["start_time"] = round(start, 3)
-    segment["end_time"] = round(end, 3)
+    rounded_start = round(start, 3)
+    rounded_end = round(end, 3)
+    segment["start_time"] = rounded_start
+    segment["end_time"] = rounded_end
     segment["duration"] = round(end - start, 3)
+    if isinstance(segment.get("segments_to_splice"), list) and len(segment["segments_to_splice"]) == 1:
+        segment["segments_to_splice"] = [(rounded_start, rounded_end)]
+    if isinstance(segment.get("sub_segments"), list) and len(segment["sub_segments"]) == 1:
+        segment["sub_segments"] = [(rounded_start, rounded_end)]
     return segment
 
 
@@ -267,6 +293,26 @@ def overlap_seconds(a_start, a_end, b_start, b_end):
 
 
 def overlap_ratio(candidate, existing):
+    c_slices = _get_splice_slices(candidate)
+    e_slices = _get_splice_slices(existing)
+
+    if len(c_slices) > 1 or len(e_slices) > 1:
+        c_intervals = c_slices if c_slices else [get_segment_bounds(candidate)]
+        e_intervals = e_slices if e_slices else [get_segment_bounds(existing)]
+
+        overlap = sum(
+            overlap_seconds(cs, ce, es, ee)
+            for cs, ce in c_intervals
+            for es, ee in e_intervals
+        )
+        if overlap <= 0:
+            return 0.0
+
+        c_dur = sum(max(0.0, ce - cs) for cs, ce in c_intervals)
+        e_dur = sum(max(0.0, ee - es) for es, ee in e_intervals)
+        shorter_duration = max(0.001, min(c_dur, e_dur))
+        return overlap / shorter_duration
+
     c_start, c_end = get_segment_bounds(candidate)
     e_start, e_end = get_segment_bounds(existing)
 
@@ -348,6 +394,9 @@ def resolve_overlapping_segments(segments, min_duration, drop_ratio=0.40):
                 dropped = True
                 break
 
+            if len(_get_splice_slices(candidate)) > 1 or len(_get_splice_slices(existing)) > 1:
+                continue
+
             trimmed = trim_candidate_overlap(candidate, existing, float(min_duration))
             if trimmed is None:
                 print(
@@ -400,6 +449,27 @@ def refine_to_sentence_boundaries(
     refined = []
 
     for segment in viral_segments["segments"]:
+        slices = _get_splice_slices(segment)
+        if slices:
+            earliest_start = round(min(s for s, _ in slices), 3)
+            latest_end = round(max(e for _, e in slices), 3)
+            total_duration = round(sum(e - s for s, e in slices), 3)
+
+            updated = dict(segment)
+            if isinstance(segment.get("segments_to_splice"), list) and segment.get("segments_to_splice"):
+                updated["segments_to_splice"] = slices
+            elif isinstance(segment.get("sub_segments"), list) and segment.get("sub_segments"):
+                updated["sub_segments"] = slices
+            updated["original_start_time"] = earliest_start
+            updated["original_end_time"] = latest_end
+            updated["start_time"] = earliest_start
+            updated["end_time"] = latest_end
+            updated["duration"] = total_duration
+            updated["roll_padded"] = False
+            updated["sentence_snapped"] = False
+            refined.append(updated)
+            continue
+
         start = to_seconds(segment.get("start_time"))
         end = to_seconds(
             segment.get("end_time"),

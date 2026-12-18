@@ -214,3 +214,114 @@ def test_check_nvenc_support():
 
     with patch("subprocess.run", side_effect=FileNotFoundError):
         assert check_nvenc_support() is False
+
+
+def test_normalize_splice_intervals_merges_snap_margin_overlaps():
+    from scripts.smart_clipping import normalize_splice_intervals
+
+    merged = normalize_splice_intervals(
+        [(1.0, 5.05), (4.95, 10.0)],
+        min_duration=5.0,
+        max_duration=90.0,
+    )
+    assert merged == [(1.0, 10.0)]
+
+    touching = normalize_splice_intervals(
+        [(1.0, 4.0), (4.0, 8.0), (8.0, 11.0)],
+        min_duration=5.0,
+        max_duration=90.0,
+    )
+    assert touching == [(1.0, 11.0)]
+
+
+def test_normalize_splice_intervals_preserves_cold_open_and_clips_duplicate_overlap():
+    from scripts.smart_clipping import normalize_splice_intervals
+
+    # Cold-open hook (45..50) first, core (10..30), payoff (42..48) overlapping hook -> payoff clipped to (42..45)
+    normalized = normalize_splice_intervals(
+        [(45.0, 50.0), (10.0, 30.0), (42.0, 48.0)],
+        min_duration=15.0,
+        max_duration=90.0,
+    )
+    assert normalized == [(45.0, 50.0), (10.0, 30.0), (42.0, 45.0)]
+
+
+def test_normalize_splice_intervals_enforces_min_and_max_duration():
+    from scripts.smart_clipping import normalize_splice_intervals
+
+    # Exceeds max_duration=30s -> trimmed from tail down to <= 30s
+    words = [
+        {"word": "awal", "start": 0.0, "end": 5.0},
+        {"word": "tengah", "start": 10.0, "end": 18.0},
+        {"word": "akhir.", "start": 20.0, "end": 24.5},
+        {"word": "kepanjangan", "start": 25.0, "end": 35.0},
+    ]
+    trimmed = normalize_splice_intervals(
+        [(0.0, 10.0), (20.0, 45.0)],
+        min_duration=10.0,
+        max_duration=30.0,
+        words=words,
+    )
+    total_trimmed = sum(e - s for s, e in trimmed)
+    assert total_trimmed <= 30.0
+    assert trimmed[-1][1] <= 40.0
+
+    # Shorter than min_duration=15s -> extended forward up to max_media_end=22.0, then prepended toward 0.0
+    extended = normalize_splice_intervals(
+        [(5.0, 10.0), (15.0, 20.0)],
+        min_duration=15.0,
+        max_duration=90.0,
+        max_media_end=22.0,
+    )
+    total_extended = sum(e - s for s, e in extended)
+    assert total_extended == pytest.approx(15.0, abs=0.01)
+    assert extended[-1][1] <= 22.0
+    assert extended[0][0] >= 0.0
+
+
+def test_run_smart_clipping_pipeline_multi_core_and_continuous_cold_open(tmp_path):
+    import json
+    from scripts.smart_clipping import run_smart_clipping_pipeline
+
+    llm_resp = json.dumps({
+        "topics": [{
+            "title": "Cold Open Multi Core",
+            "score": 92,
+            "segments": {
+                "hook": {"start_time": 45.0, "end_time": 50.0, "text": "Cold open hook."},
+                "core": [
+                    {"start_time": 25.0, "end_time": 35.0, "text": "Core two."},
+                    {"start_time": 10.0, "end_time": 20.0, "text": "Core one."},
+                ],
+                "payoff": {"start_time": 40.0, "end_time": 47.0, "text": "Payoff."},
+            }
+        }]
+    })
+
+    with patch("scripts.create_viral_segments.load_transcript", return_value=[]), \
+         patch("scripts.create_viral_segments.preprocess_transcript_for_ai", return_value="dummy"), \
+         patch("scripts.smart_clipping.query_ai_backend", return_value=llm_resp), \
+         patch("scripts.smart_clipping.compute_audio_energy_score", return_value=80.0):
+        splice_res = run_smart_clipping_pipeline(
+            project_folder=str(tmp_path),
+            min_duration=15.0,
+            max_duration=90.0,
+            mode="splice",
+            remove_dead_air=False,
+        )
+        seg = splice_res["segments"][0]
+        # Hook first, ordered cores, payoff clipped against cold-open hook (40..45)
+        assert seg["segments_to_splice"] == [(45.0, 50.0), (10.0, 20.0), (25.0, 35.0), (40.0, 45.0)]
+        assert seg["duration"] == pytest.approx(30.0, abs=0.01)
+
+        cont_res = run_smart_clipping_pipeline(
+            project_folder=str(tmp_path),
+            min_duration=15.0,
+            max_duration=90.0,
+            mode="continuous",
+            remove_dead_air=False,
+        )
+        cont_seg = cont_res["segments"][0]
+        assert cont_seg["segments_to_splice"] == [(10.0, 50.0)]
+        assert cont_seg["start_time"] == 10.0
+        assert cont_seg["end_time"] == 50.0
