@@ -367,3 +367,69 @@ def test_main_smart_clipping_passes_themes_and_viral_mode(tmp_path, monkeypatch)
         assert mock_create.call_args.args[1] is False
         assert mock_create.call_args.args[2] == "finance,ai"
         assert res_themed == {"segments": [{"title": "fb"}]}
+
+
+def test_refine_sub_segments_legacy_key_and_non_fallback_themes_guard(tmp_path):
+    project_folder = str(tmp_path)
+    (tmp_path / "input.json").write_text(json.dumps({"segments": []}), encoding="utf-8")
+
+    seg_multi = {
+        "title": "Legacy Multi SubSegments",
+        "score": 94,
+        "start_time": 0.0,
+        "end_time": 10.0,
+        "duration": 99.0,  # Intentionally stale; must resync to sub_segments
+        "sub_segments": [(10.0, 20.0), (140.0, 155.0)],
+    }
+    seg_one_overlap = {
+        "title": "One Slice SubSegments",
+        "score": 85,
+        "start_time": 15.0,
+        "end_time": 40.0,
+        "duration": 25.0,
+        "sub_segments": [(15.0, 40.0)],  # overlaps 5s with seg_multi (20% <= 40%) -> kept without outer trim against 155
+    }
+
+    with patch("scripts.refine_segments.get_project_video_duration", return_value=200.0):
+        refined = refine_segments.refine_to_sentence_boundaries(
+            {"segments": [seg_multi, seg_one_overlap]},
+            project_folder=project_folder,
+            min_duration=15.0,
+            max_duration=90.0,
+        )
+
+    assert len(refined["segments"]) == 2
+    assert refined["segments"][0]["start_time"] == 10.0
+    assert refined["segments"][0]["end_time"] == 155.0
+    assert refined["segments"][0]["duration"] == 25.0
+    assert refined["segments"][0]["sub_segments"] == [(10.0, 20.0), (140.0, 155.0)]
+    assert refined["segments"][1]["sub_segments"] == [(15.0, 40.0)]
+
+    # Non-fallback pipeline run ignores stale themes when viral_mode=True
+    from scripts import smart_clipping
+
+    llm_ok = json.dumps({
+        "topics": [{
+            "title": "Valid Topic",
+            "score": 90,
+            "segments": {
+                "hook": {"start_time": 0.0, "end_time": 5.0, "text": "Hook."},
+                "core": [{"start_time": 6.0, "end_time": 20.0, "text": "Core."}],
+                "payoff": {"start_time": 22.0, "end_time": 30.0, "text": "Payoff."},
+            },
+        }]
+    })
+    with patch("scripts.create_viral_segments.load_transcript", return_value=[]), \
+         patch("scripts.create_viral_segments.preprocess_transcript_for_ai", return_value="sample"), \
+         patch("scripts.smart_clipping.query_ai_backend", return_value=llm_ok) as mock_q, \
+         patch("scripts.smart_clipping.compute_audio_energy_score", return_value=80.0):
+        res = smart_clipping.run_smart_clipping_pipeline(
+            project_folder=str(tmp_path / "proj_non_fb"),
+            viral_mode=True,
+            themes="stale_theme",
+            min_duration=15.0,
+            max_duration=90.0,
+        )
+    assert len(res["segments"]) == 1
+    assert "stale_theme" not in mock_q.call_args.kwargs["prompt"]
+

@@ -325,3 +325,79 @@ def test_run_smart_clipping_pipeline_multi_core_and_continuous_cold_open(tmp_pat
         assert cont_seg["segments_to_splice"] == [(10.0, 50.0)]
         assert cont_seg["start_time"] == 10.0
         assert cont_seg["end_time"] == 50.0
+
+
+def test_normalize_splice_intervals_skips_non_numeric_and_inverted_bounds():
+    from scripts.smart_clipping import normalize_splice_intervals
+
+    assert normalize_splice_intervals([]) == []
+    assert normalize_splice_intervals([(10.0, 5.0), (5.0, 5.0)]) == []
+
+    cleaned = normalize_splice_intervals(
+        [("bad", 10.0), (None, 5.0), (1.0,), (20.0, 10.0), (5.0, 5.0), (-2.0, 15.0)],
+        min_duration=10.0,
+        max_duration=90.0,
+    )
+    assert cleaned == [(0.0, 15.0)]
+
+
+def test_normalize_splice_intervals_tail_trim_resnaps_to_word_and_pops_tiny_tail():
+    from scripts.smart_clipping import normalize_splice_intervals
+
+    # Last slice target_end=40.0; word "selesai." ends at 38.8 (+0.05 = 38.85, Tier 0)
+    # vs closer plain word "terus" at 39.7 (+0.05 = 39.75, Tier 2) -> prefers Tier 0 38.85 <= 40.0
+    words = [
+        {"word": "Mulai.", "start": 20.0, "end": 21.0},
+        {"word": "selesai.", "start": 38.0, "end": 38.8},
+        {"word": "terus", "start": 39.0, "end": 39.7},
+        {"word": "lagi", "start": 39.8, "end": 41.0},
+    ]
+    trimmed = normalize_splice_intervals(
+        [(0.0, 10.0), (20.0, 45.0)],
+        min_duration=10.0,
+        max_duration=30.0,
+        words=words,
+    )
+    assert trimmed == [(0.0, 10.0), (20.0, 38.85)]
+    assert sum(e - s for s, e in trimmed) <= 30.0
+
+    # Trailing slice whose remaining_dur < min_slice_duration (0.3s) is popped cleanly
+    popped = normalize_splice_intervals(
+        [(0.0, 29.9), (40.0, 50.0)],
+        min_duration=10.0,
+        max_duration=30.0,
+    )
+    assert popped == [(0.0, 29.9)]
+
+
+def test_normalize_splice_intervals_shortfall_and_cold_open_extension():
+    from scripts.smart_clipping import normalize_splice_intervals
+
+    # Unresolvable shortfall: media ends at 10.0, total reaches 8.0 < min_duration=15.0 without inventing > max_media_end
+    shortfall = normalize_splice_intervals(
+        [(1.0, 4.0), (6.0, 9.0)],
+        min_duration=15.0,
+        max_duration=90.0,
+        max_media_end=10.0,
+    )
+    assert shortfall == [(0.0, 4.0), (6.0, 10.0)]
+    assert sum(e - s for s, e in shortfall) == pytest.approx(8.0, abs=0.01)
+
+    # Cold-open bounded extension must not cross into earlier cold-open hook at 45.0
+    cold_ext = normalize_splice_intervals(
+        [(45.0, 48.0), (10.0, 12.0)],
+        min_duration=15.0,
+        max_duration=90.0,
+        max_media_end=50.0,
+    )
+    assert cold_ext == [(45.0, 48.0), (10.0, 22.0)]
+    assert sum(e - s for s, e in cold_ext) == pytest.approx(15.0, abs=0.01)
+
+    # Incoming interval spanning an earlier cold-open slice splits without duplicating covered frames
+    split = normalize_splice_intervals(
+        [(45.0, 50.0), (40.0, 60.0)],
+        min_duration=15.0,
+        max_duration=90.0,
+    )
+    assert split == [(45.0, 50.0), (40.0, 45.0), (50.0, 60.0)]
+

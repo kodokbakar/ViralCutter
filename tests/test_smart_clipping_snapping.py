@@ -136,3 +136,41 @@ def test_snap_segment_boundaries_min_duration_with_sentence_snapping():
     assert s == pytest.approx(2.05, abs=0.01)
     assert e == pytest.approx(4.25, abs=0.01)
     assert e - s >= 1.8
+
+
+def test_snap_tier0_punctuation_and_major_pause_beat_tier1_and_unsorted_words():
+    # Unsorted word list with Tier 0 ('?' and major pause >= 0.7s) vs Tier 1 (',' and 0.45s pause) vs Tier 2
+    sorted_words = [
+        {"word": "Kenapa?", "start": 1.00, "end": 1.40},       # Tier 0 end ('?')
+        {"word": "Karena", "start": 1.50, "end": 1.80},        # Tier 0 start (after '?')
+        {"word": "biasa,", "start": 1.85, "end": 2.20},        # Tier 1 end (',')
+        {"word": "lalu", "start": 2.65, "end": 2.95},          # Tier 1 start (0.45s pause)
+        {"word": "jeda", "start": 3.70, "end": 4.00},          # Tier 0 start (0.75s >= 0.7s pause)
+        {"word": "akhir!", "start": 4.05, "end": 4.40},        # Tier 0 end ('!')
+    ]
+    unsorted_words = [sorted_words[4], sorted_words[1], sorted_words[5], sorted_words[0], sorted_words[3], sorted_words[2]]
+
+    # Near 2.15: "biasa," (end=2.20, diff=0.05, Tier 1) vs "Kenapa?" (end=1.40, diff=0.75, Tier 0) -> Tier 0 wins
+    assert snap_time_to_word_boundary(2.15, sorted_words, is_start=False, window=1.0, margin=0.05) == pytest.approx(1.45, abs=0.01)
+    assert snap_time_to_word_boundary(2.15, unsorted_words, is_start=False, window=1.0, margin=0.05) == pytest.approx(1.45, abs=0.01)
+
+    # Near 2.70: "lalu" (start=2.65, diff=0.05, Tier 1 pause=0.45) vs "jeda" (start=3.70, diff=1.00, Tier 0 pause=0.75) -> Tier 0 wins
+    assert snap_time_to_word_boundary(2.70, sorted_words, is_start=True, window=1.2, margin=0.05) == pytest.approx(3.65, abs=0.01)
+    assert snap_time_to_word_boundary(2.70, unsorted_words, is_start=True, window=1.2, margin=0.05) == pytest.approx(3.65, abs=0.01)
+
+
+def test_snap_segment_boundaries_min_duration_fallback_when_no_candidate_in_window():
+    words = [
+        {"word": "Satu.", "start": 1.00, "end": 1.40},
+        {"word": "Dua.", "start": 1.50, "end": 1.90},
+    ]
+    # min_duration=5.0 cannot be satisfied by any word in window=1.0 -> falls back to snapped_start + min_duration
+    s, e = snap_segment_boundaries(1.00, 1.85, words, margin=0.05, min_duration=5.0, window=1.0)
+    assert s == pytest.approx(0.95, abs=0.01)
+    assert e == pytest.approx(5.95, abs=0.01)
+
+    # Empty word list preserves non-negative bounds and min_duration
+    s_empty, e_empty = snap_segment_boundaries(-1.0, 0.5, [], margin=0.05, min_duration=3.0)
+    assert s_empty == 0.0
+    assert e_empty == 3.0
+

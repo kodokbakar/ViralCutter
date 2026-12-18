@@ -342,3 +342,95 @@ def test_build_narrative_prompt_contains_standalone_coherence_guards():
         "payoff": {"start_time": 25.0, "end_time": 30.0, "text": "Solusinya adalah catat arus kas harian."},
     })
     assert clean_warnings == []
+
+
+def test_build_narrative_prompt_missing_prompt_file_and_transcript_text_template(tmp_path):
+    # Missing prompt_file path falls back safely to built-in narrative prompt
+    missing_prompt = build_narrative_prompt(
+        "transcript here",
+        prompt_file=str(tmp_path / "missing_prompt.txt"),
+        themes="productivity",
+    )
+    assert '"topics"' in missing_prompt
+    assert "THEME FOCUS" in missing_prompt
+    assert "productivity" in missing_prompt
+
+    # Custom {transcript_text} template without {themes}/{virality_instruction} appends THEME FOCUS
+    custom_tmpl = tmp_path / "narrative_tmpl.txt"
+    custom_tmpl.write_text("Analyze:\n{transcript_text}\nLimit {target_min}-{target_max}s for {num_topics} topics.", encoding="utf-8")
+    rendered = build_narrative_prompt(
+        "hello world",
+        target_min=20,
+        target_max=60,
+        num_topics=2,
+        themes="ai,startup",
+        prompt_file=str(custom_tmpl),
+    )
+    assert "hello world" in rendered
+    assert "Limit 20-60s for 2 topics." in rendered
+    assert "THEME FOCUS: ai,startup" in rendered
+
+
+def test_check_splice_coherence_words_fallback_and_contiguous_vs_cold_open():
+    from scripts.smart_clipping import check_splice_coherence
+
+    # Contiguous beats (no jump cut) must not trigger jump-boundary pronoun warning
+    contiguous = check_splice_coherence({
+        "hook": {"start_time": 1.0, "end_time": 5.0, "text": "Startup ini rugi besar."},
+        "core": [{"start_time": 5.0, "end_time": 15.0, "text": "It happened in Q4."}],
+    })
+    assert contiguous == []
+
+    # Empty beat text falls back to words slice; catches cold-open backward jump + "hal tersebut"
+    words = [
+        {"word": "Kenapa", "start": 45.0, "end": 45.5},
+        {"word": "gagal?", "start": 45.6, "end": 49.0},
+        {"word": "Hal", "start": 10.0, "end": 10.3},
+        {"word": "tersebut", "start": 10.4, "end": 10.9},
+        {"word": "fatal.", "start": 11.0, "end": 15.0},
+    ]
+    cold_open_warnings = check_splice_coherence(
+        {
+            "hook": {"start_time": 45.0, "end_time": 49.5, "text": ""},
+            "core": [{"start_time": 10.0, "end_time": 15.0, "text": ""}],
+        },
+        words=words,
+    )
+    assert any("hal tersebut" in w.lower() for w in cold_open_warnings)
+
+
+def test_parse_narrative_topics_rubric_aliases_and_omitted_rubric():
+    import json
+
+    payload = json.dumps({
+        "topics": [
+            {
+                "title": "Alias Rubric",
+                "score": 85,
+                "rubric": {
+                    "hook": 9.5,
+                    "retention": "bad",
+                    "emotion": 0.2,
+                    "share": 11.0,
+                    "audio_dynamics": 8.4,
+                },
+                "segments": {"hook": {"start_time": 0.0, "end_time": 5.0, "text": "Hook."}},
+            },
+            {
+                "title": "Omitted Rubric",
+                "score": 80,
+                "segments": {"hook": {"start_time": 10.0, "end_time": 16.0, "text": "Hook 2."}},
+            },
+        ]
+    })
+    topics = parse_narrative_topics(payload)
+    assert len(topics) == 2
+    r0 = topics[0]["rubric"]
+    assert r0["hook_strength"] == 9.5
+    assert r0["retention_flow"] == 8.0
+    assert r0["emotional_resonance"] == 1.0
+    assert r0["shareability"] == 10.0
+    assert r0["audio_dynamics"] == 8.4
+    assert "verdict" not in r0
+    assert topics[1]["rubric"] is None
+
