@@ -4,10 +4,27 @@ import shutil
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 from webui.backend.config import VIRALS_DIR
 from webui.backend.core.security import is_drive_path
+
+
+def is_custom_cmd_allowed() -> bool:
+    return os.environ.get("VIRALCUTTER_ALLOW_CUSTOM_CMD", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def _guard_project_folder_name(name: str) -> str:
+    if not name or "\0" in name or ".." in name or "/" in name or "\\" in name:
+        raise ValueError("Invalid project_name: path traversal or separators are not allowed")
+    cleaned = name.strip()
+    if not cleaned or cleaned.lower() in {"uploads", ".", ".."}:
+        raise ValueError(f"Access denied: '{name}' is a protected project directory name")
+    return cleaned
 
 
 class JobRunRequest(BaseModel):
@@ -51,6 +68,7 @@ class JobRunRequest(BaseModel):
     whisper_preset: str = Field(default="custom", description="Preset: fast, balanced, accurate, custom")
     whisper_batch_size: Optional[int] = Field(default=None, ge=1, le=64, description="Whisper batch size override")
     whisper_chunk_size: Optional[int] = Field(default=None, ge=5, le=60, description="Whisper chunk size override")
+    whisper_prompt: Optional[str] = Field(default=None, description="Optional Whisper initial_prompt vocabulary hint")
 
     # AI backend
     ai_backend: str = Field(default="gemini", description="AI backend: gemini, g4f, local, custom, manual")
@@ -75,6 +93,8 @@ class JobRunRequest(BaseModel):
     face_two_threshold: float = Field(default=0.60, description="Two face threshold")
     face_confidence_threshold: float = Field(default=0.30, description="Confidence threshold")
     face_dead_zone: str = Field(default="40", description="Camera dead zone")
+    camera_transition: str = Field(default="smooth", description="Camera transition mode: smooth or hard_cut")
+    min_cut_hold_seconds: float = Field(default=3.0, ge=0.0, description="Minimum hold seconds between speaker cuts in hard_cut mode")
     focus_active_speaker: bool = Field(default=False, description="Focus active speaker")
     active_speaker_mar: float = Field(default=0.03, description="Mouth aspect ratio threshold")
     active_speaker_score_diff: float = Field(default=1.5, description="Score difference")
@@ -115,9 +135,20 @@ class JobRunRequest(BaseModel):
     broll_sfx_volume: float = Field(default=0.35, description="Volume multiplier for B-roll sound effects (0.0 to 1.0)")
 
     # General / test overrides
+    transcribe_only: bool = Field(default=False, description="Stop cleanly after WhisperX transcription")
+    use_existing_segments: bool = Field(default=False, description="Reuse existing viral_segments.txt/json in all pipeline modes")
     skip_prompts: bool = Field(default=True, description="Always run non-interactively")
     custom_cmd: Optional[List[str]] = Field(default=None, description="Custom command override for testing")
     _temp_files: List[str] = PrivateAttr(default_factory=list)
+
+    @field_validator("custom_cmd")
+    @classmethod
+    def _reject_custom_cmd_unless_enabled(cls, v: Optional[List[str]]) -> Optional[List[str]]:
+        if v is not None and not is_custom_cmd_allowed():
+            raise ValueError(
+                "custom_cmd is disabled unless VIRALCUTTER_ALLOW_CUSTOM_CMD=1 is explicitly set"
+            )
+        return v
 
     def _ensure_input_video(self, project_dir: Path, source_path: str) -> None:
         src = Path(source_path)
@@ -158,6 +189,10 @@ class JobRunRequest(BaseModel):
     def to_cli_args(self, python_exec: str, script_path: str) -> List[str]:
         """Convert request to command-line argument list."""
         if self.custom_cmd:
+            if not is_custom_cmd_allowed():
+                raise PermissionError(
+                    "custom_cmd is disabled unless VIRALCUTTER_ALLOW_CUSTOM_CMD=1 is explicitly set"
+                )
             return self.custom_cmd
 
         self.cleanup_temp_files()
@@ -168,7 +203,7 @@ class JobRunRequest(BaseModel):
         if self.project_path:
             raw_proj = Path(self.project_path)
             if is_drive_path(raw_proj):
-                proj_name = self.project_name or raw_proj.name
+                proj_name = _guard_project_folder_name(self.project_name or raw_proj.name)
                 proj_dir = VIRALS_DIR / proj_name
                 proj_dir.mkdir(parents=True, exist_ok=True)
                 if self.video_path:
@@ -182,7 +217,8 @@ class JobRunRequest(BaseModel):
             cmd.extend(["--project-path", str(proj_dir)])
             cmd.append("--skip-youtube-subs")
         elif self.project_name:
-            proj_dir = VIRALS_DIR / self.project_name
+            safe_proj_name = _guard_project_folder_name(self.project_name)
+            proj_dir = VIRALS_DIR / safe_proj_name
             if self.video_path:
                 self._ensure_input_video(proj_dir, self.video_path)
             cmd.extend(["--project-path", str(proj_dir)])
@@ -191,16 +227,16 @@ class JobRunRequest(BaseModel):
             vid_path = Path(self.video_path)
             if is_drive_path(vid_path):
                 if vid_path.is_dir():
-                    proj_name = self.project_name or vid_path.name
+                    proj_name = _guard_project_folder_name(self.project_name or vid_path.name)
                     proj_dir = VIRALS_DIR / proj_name
                     if (vid_path / "input.mp4").is_file():
                         self._ensure_input_video(proj_dir, str(vid_path / "input.mp4"))
                 elif vid_path.name == "input.mp4":
-                    proj_name = self.project_name or vid_path.parent.name
+                    proj_name = _guard_project_folder_name(self.project_name or vid_path.parent.name)
                     proj_dir = VIRALS_DIR / proj_name
                     self._ensure_input_video(proj_dir, str(vid_path))
                 else:
-                    proj_name = self.project_name or vid_path.stem
+                    proj_name = _guard_project_folder_name(self.project_name or vid_path.stem)
                     proj_dir = VIRALS_DIR / proj_name
                     self._ensure_input_video(proj_dir, str(vid_path))
             elif vid_path.is_dir():
@@ -208,7 +244,8 @@ class JobRunRequest(BaseModel):
             elif vid_path.name == "input.mp4":
                 proj_dir = vid_path.parent
             else:
-                proj_dir = VIRALS_DIR / vid_path.stem
+                proj_name = _guard_project_folder_name(vid_path.stem)
+                proj_dir = VIRALS_DIR / proj_name
                 self._ensure_input_video(proj_dir, str(vid_path))
             cmd.extend(["--project-path", str(proj_dir)])
             cmd.append("--skip-youtube-subs")
@@ -282,6 +319,8 @@ class JobRunRequest(BaseModel):
             cmd.extend(["--whisper-batch-size", str(int(self.whisper_batch_size))])
         if self.whisper_chunk_size is not None:
             cmd.extend(["--whisper-chunk-size", str(int(self.whisper_chunk_size))])
+        if self.whisper_prompt and str(self.whisper_prompt).strip():
+            cmd.extend(["--whisper-prompt", str(self.whisper_prompt).strip()])
 
         # AI
         if self.prompt_file:
@@ -326,6 +365,10 @@ class JobRunRequest(BaseModel):
             cmd.extend(["--face-confidence-threshold", str(float(self.face_confidence_threshold))])
         if self.face_dead_zone is not None:
             cmd.extend(["--face-dead-zone", str(self.face_dead_zone)])
+        if self.camera_transition:
+            cmd.extend(["--camera-transition", str(self.camera_transition)])
+        if self.min_cut_hold_seconds is not None:
+            cmd.extend(["--min-cut-hold", str(float(self.min_cut_hold_seconds))])
 
         if self.focus_active_speaker:
             cmd.append("--focus-active-speaker")
@@ -388,6 +431,12 @@ class JobRunRequest(BaseModel):
             else:
                 cmd.append("--no-broll-sfx")
             cmd.extend(["--broll-sfx-volume", str(float(self.broll_sfx_volume or 0.35))])
+
+        if self.transcribe_only:
+            cmd.append("--transcribe-only")
+
+        if self.use_existing_segments:
+            cmd.append("--use-existing-segments")
 
         if self.skip_prompts:
             cmd.append("--skip-prompts")

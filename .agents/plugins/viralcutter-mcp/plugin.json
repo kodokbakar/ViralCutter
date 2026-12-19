@@ -1,0 +1,10 @@
+{
+  "name": "viralcutter-mcp",
+  "displayName": "ViralCutter MCP Server",
+  "version": "1.0.0",
+  "description": "Control ViralCutter via MCP (Stdio or Streamable HTTP) with zero external LLM API keys required.",
+  "mcpConfig": "mcp_config.json",
+  "skills": [
+    "skills/viralcutter/SKILL.md"
+  ]
+}

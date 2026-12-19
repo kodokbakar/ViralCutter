@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "viralcutter": {
+      "command": "python",
+      "args": [
+        "scripts/launch_mcp.py"
+      ]
+    }
+  }
+}

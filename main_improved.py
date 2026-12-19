@@ -167,6 +167,23 @@ def extract_cached_audio(video_path, project_folder):
         print(f"[AUDIO CACHE] Notice: Falling back to direct video processing ({e})", flush=True)
     return None
 
+def _load_existing_viral_segments(project_folder):
+    """Load existing viral segments from viral_segments.txt or viral_segments.json."""
+    if not project_folder:
+        return None, None
+    for fname in ("viral_segments.txt", "viral_segments.json"):
+        cand = os.path.join(project_folder, fname)
+        if os.path.exists(cand):
+            try:
+                with open(cand, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return data, cand
+            except Exception as e:
+                print(i18n("Error loading JSON: {}.").format(e))
+    return None, None
+
+
 def build_parser():
     # Configuração de Argumentos via Linha de Comando (CLI)
     parser = argparse.ArgumentParser(description="ViralCutter CLI")
@@ -188,6 +205,12 @@ def build_parser():
     parser.add_argument("--whisper-preset", default="custom", choices=["fast", "balanced", "accurate", "custom"], help="WhisperX transcription preset")
     parser.add_argument("--whisper-batch-size", type=int, help="WhisperX batch size override")
     parser.add_argument("--whisper-chunk-size", type=int, help="WhisperX chunk size override")
+    parser.add_argument(
+        "--whisper-prompt",
+        type=str,
+        default=None,
+        help="Optional initial prompt / vocabulary hint for Whisper transcription (speaker names, slang, domain terms)",
+    )
     parser.add_argument("--ai-backend", choices=["manual", "gemini", "g4f", "local", "custom", "offline"], help="AI backend for viral analysis")
     parser.add_argument("--ai-base-url", help="Base URL for custom OpenAI-compatible API (e.g. 'http://localhost:11434/v1')")
     parser.add_argument("--api-key", help="API Key (required for Gemini or custom cloud AI)")
@@ -255,7 +278,9 @@ def build_parser():
     parser.add_argument("--face-two-threshold", type=float, default=0.60, help="Relative area threshold to trigger 2-face mode (default: 0.60)")
     parser.add_argument("--face-confidence-threshold", type=float, default=0.30, help="Face detection confidence threshold (0.0 - 1.0) (default: 0.30)")
     parser.add_argument("--face-dead-zone", type=str, default="40", help="Camera movement dead zone in pixels (default: 40)") # str to support future "auto"
-    parser.add_argument("--focus-active-speaker", action="store_true", help="Enable experimental active speaker focus (InsightFace only)")
+    parser.add_argument("--camera-transition", choices=["smooth", "hard_cut"], default="smooth", help="Camera transition mode: 'smooth' or 'hard_cut'")
+    parser.add_argument("--min-cut-hold", type=float, default=3.0, help="Minimum hold time in seconds between speaker cuts in hard_cut mode (default: 3.0)")
+    parser.add_argument("--focus-active-speaker", action="store_true", help="Enable active speaker focus")
     parser.add_argument("--active-speaker-mar", type=float, default=0.03, help="Mouth Aspect Ratio threshold for active speaker (0.0 - 1.0) (default: 0.03)")
     parser.add_argument("--active-speaker-score-diff", type=float, default=1.5, help="Score difference to focus on active speaker (default: 1.5)")
     parser.add_argument("--include-motion", action="store_true", help="Include motion (body/head movement) in activity score")
@@ -263,6 +288,9 @@ def build_parser():
     parser.add_argument("--active-speaker-motion-sensitivity", type=float, default=0.05, help="Motion sensitivity multiplier (default: 0.05)")
     parser.add_argument("--active-speaker-decay", type=float, default=2.0, help="Activity score decay rate (default: 2.0)")
     parser.add_argument("--skip-prompts", action="store_true", help="Skip interactive prompts and use defaults/existing files")
+    parser.add_argument("--transcribe-only", action="store_true", help="Stop cleanly after WhisperX transcription")
+    parser.add_argument("--use-existing-segments", action="store_true", help="Reuse existing viral_segments.txt or viral_segments.json across all pipeline modes")
+    parser.add_argument("--force-recut", action="store_true", help="Force re-cutting segments even if cuts/ already exists")
     parser.add_argument("--video-quality", choices=["best", "1080p", "720p", "480p"], default="best", help="Video download quality")
     parser.add_argument("--skip-youtube-subs", action="store_true", help="Skip downloading YouTube subtitles")
     parser.add_argument("--translate-target", help="Target language code for subtitle translation (e.g. 'pt', 'en').")
@@ -438,6 +466,8 @@ def parse_arguments(argv=None):
 
 def main():
     args = parse_arguments()
+    if getattr(args, "transcribe_only", False):
+        args.skip_prompts = True
     
     # Workflow Logic
     workflow_choice = args.workflow
@@ -484,7 +514,7 @@ def main():
              sys.exit(1)
 
     # Se não temos URL via CLI nem Project Path, pedimos agora
-    if not url and not project_path_arg:
+    if not url and not project_path_arg and not args.gdrive_file_id:
         if args.skip_prompts:
              print(i18n("No URL provided and skipping prompts. Trying to load latest project..."))
              # Fallthrough to project loading logic
@@ -493,9 +523,9 @@ def main():
             if user_input:
                 url = user_input
     
-    if not url and not input_video:
+    if not url and not input_video and not args.gdrive_file_id:
         # Usuário apertou Enter (Vazio) -> Tentar pegar último projeto
-        base_virals = "VIRALS"
+        base_virals = os.environ.get("VIRALCUTTER_OUTPUT_DIR", "").strip() or "VIRALS"
         if os.path.exists(base_virals):
             subdirs = [os.path.join(base_virals, d) for d in os.listdir(base_virals) if os.path.isdir(os.path.join(base_virals, d))]
             if subdirs:
@@ -519,163 +549,185 @@ def main():
     # -------------------------------------------------------------------------
     viral_segments = None
     project_folder_anticipated = None
-
-    if input_video:
-        # Se já temos o vídeo, podemos deduzir a pasta
-        project_folder_anticipated = os.path.dirname(input_video)
-        viral_segments_file = os.path.join(project_folder_anticipated, "viral_segments.txt")
-        
-        if os.path.exists(viral_segments_file) and not getattr(args, "smart_clipping", False) and getattr(args, "pipeline_mode", "podcast") != "gaming":
-             print(i18n("\nExisting viral segments found: {}").format(viral_segments_file))
-             if args.skip_prompts:
-                 use_existing_json = 'yes'
-             else:
-                 use_existing_json = input(i18n("Use existing viral segments? (yes/no) [default: yes]: ")).strip().lower()
-             
-             if use_existing_json in ['', 'y', 'yes']:
-                try:
-                    with open(viral_segments_file, 'r', encoding='utf-8') as f:
-                        viral_segments = json.load(f)
-                    print(i18n("Loaded existing viral segments. Skipping configuration prompts."))
-                    if viral_segments and "segments" in viral_segments:
-                        print(f"DEBUG: Loaded {len(viral_segments['segments'])} segments from file.")
-                    else:
-                        print("DEBUG: Loaded JSON but 'segments' key is missing or empty.")
-                except Exception as e:
-                    print(i18n("Error loading JSON: {}.").format(e))
-
-    # Variaveis de config de IA (só necessárias se não tivermos os segmentos)
     num_segments = None
     viral_mode = False
     themes = ""
     ai_backend = "manual" # default
     api_key = None
-    
-    if not viral_segments:
-        num_segments = args.segments
-        if not num_segments:
-            if args.skip_prompts:
-                print(i18n("No segments count provided and skip-prompts is ON. Using default 3."))
-                num_segments = 3
-            else:
-                num_segments = interactive_input_int("Enter the number of viral segments to create: ")
 
-        viral_mode = args.viral
-        if not args.viral and not args.themes:
-            if args.skip_prompts:
-                print(i18n("Viral mode not set, defaulting to True."))
-                viral_mode = True
-            else:
-                response = input(i18n("Do you want viral mode? (yes/no): ")).lower()
-                viral_mode = response in ['yes', 'y']
-        
-        themes = args.themes if args.themes else ""
-        if not viral_mode and not themes:
+    if not getattr(args, "transcribe_only", False):
+        if input_video:
+            # Se já temos o vídeo, podemos deduzir a pasta
+            project_folder_anticipated = os.path.dirname(input_video)
+            viral_segments_file = os.path.join(project_folder_anticipated, "viral_segments.txt")
+            use_existing_flag = getattr(args, "use_existing_segments", False)
+            manual_skip_flag = (
+                getattr(args, "ai_backend", None) == "manual"
+                and getattr(args, "skip_prompts", False)
+            )
+            legacy_flag = (
+                os.path.exists(viral_segments_file)
+                and not getattr(args, "smart_clipping", False)
+                and getattr(args, "pipeline_mode", "podcast") != "gaming"
+            )
+
+            if use_existing_flag:
+                loaded_segs, loaded_path = _load_existing_viral_segments(project_folder_anticipated)
+                if loaded_segs and loaded_segs.get("segments"):
+                    viral_segments = loaded_segs
+                    print(i18n("Loaded existing viral segments from {}. Skipping configuration prompts.").format(loaded_path))
+                elif workflow_choice != "3" and not burn_only_mode:
+                    print(i18n("Error: --use-existing-segments specified, but no valid segments found in {}.").format(project_folder_anticipated), flush=True)
+                    sys.exit(1)
+            elif manual_skip_flag:
+                loaded_segs, loaded_path = _load_existing_viral_segments(project_folder_anticipated)
+                if loaded_segs and loaded_segs.get("segments"):
+                    viral_segments = loaded_segs
+                    print(i18n("Loaded existing viral segments from {}. Skipping configuration prompts.").format(loaded_path))
+            elif legacy_flag:
+                print(i18n("\nExisting viral segments found: {}").format(viral_segments_file))
+                if args.skip_prompts:
+                    use_existing_json = 'yes'
+                else:
+                    use_existing_json = input(i18n("Use existing viral segments? (yes/no) [default: yes]: ")).strip().lower()
+
+                if use_existing_json in ['', 'y', 'yes']:
+                    try:
+                        with open(viral_segments_file, 'r', encoding='utf-8') as f:
+                            viral_segments = json.load(f)
+                        print(i18n("Loaded existing viral segments. Skipping configuration prompts."))
+                        if viral_segments and "segments" in viral_segments:
+                            print(f"DEBUG: Loaded {len(viral_segments['segments'])} segments from file.")
+                        else:
+                            print("DEBUG: Loaded JSON but 'segments' key is missing or empty.")
+                    except Exception as e:
+                        print(i18n("Error loading JSON: {}.").format(e))
+
+        if not viral_segments:
+            num_segments = args.segments
+            if not num_segments:
+                if args.skip_prompts:
+                    print(i18n("No segments count provided and skip-prompts is ON. Using default 3."))
+                    num_segments = 3
+                else:
+                    num_segments = interactive_input_int("Enter the number of viral segments to create: ")
+
+            viral_mode = args.viral
+            if not args.viral and not args.themes:
+                if args.skip_prompts:
+                    print(i18n("Viral mode not set, defaulting to True."))
+                    viral_mode = True
+                else:
+                    response = input(i18n("Do you want viral mode? (yes/no): ")).lower()
+                    viral_mode = response in ['yes', 'y']
+            
+            themes = args.themes if args.themes else ""
+            if not viral_mode and not themes:
+                if not args.skip_prompts:
+                     themes = input(i18n("Enter themes (comma-separated, leave blank if viral mode is True): "))
+
+            # Duration Config
+            print(i18n("\nCurrent duration settings: {}s - {}s").format(args.min_duration, args.max_duration))
             if not args.skip_prompts:
-                 themes = input(i18n("Enter themes (comma-separated, leave blank if viral mode is True): "))
+                change_dur = input(i18n("Change duration? (y/n) [default: n]: ")).strip().lower()
+                if change_dur in ['y', 'yes']:
+                     try:
+                         min_d = input(i18n("Minimum duration [{}]: ").format(args.min_duration)).strip()
+                         if min_d: args.min_duration = int(min_d)
+                         
+                         max_d = input(i18n("Maximum duration [{}]: ").format(args.max_duration)).strip()
+                         if max_d: args.max_duration = int(max_d)
+                     except ValueError:
+                         print(i18n("Invalid number. Using previous values."))
 
-        # Duration Config
-        print(i18n("\nCurrent duration settings: {}s - {}s").format(args.min_duration, args.max_duration))
-        if not args.skip_prompts:
-            change_dur = input(i18n("Change duration? (y/n) [default: n]: ")).strip().lower()
-            if change_dur in ['y', 'yes']:
-                 try:
-                     min_d = input(i18n("Minimum duration [{}]: ").format(args.min_duration)).strip()
-                     if min_d: args.min_duration = int(min_d)
-                     
-                     max_d = input(i18n("Maximum duration [{}]: ").format(args.max_duration)).strip()
-                     if max_d: args.max_duration = int(max_d)
-                 except ValueError:
-                     print(i18n("Invalid number. Using previous values."))
+            # Load API Config
+            config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'api_config.json')
+            api_config = {}
+            if os.path.exists(config_path):
+                try:
+                    with open(config_path, 'r', encoding='utf-8') as f:
+                        api_config = json.load(f)
+                except:
+                    pass
 
-        # Load API Config
-        config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'api_config.json')
-        api_config = {}
-        if os.path.exists(config_path):
-            try:
-                with open(config_path, 'r', encoding='utf-8') as f:
-                    api_config = json.load(f)
-            except:
-                pass
+            # Seleção do Backend de IA
+            ai_backend = args.ai_backend
+            
+            # Try to load backend from config if not in args
+            if not ai_backend and api_config.get("selected_api"):
+                ai_backend = api_config.get("selected_api")
+                print(i18n("Using AI Backend from config: {}").format(ai_backend))
 
-        # Seleção do Backend de IA
-        ai_backend = args.ai_backend
-        
-        # Try to load backend from config if not in args
-        if not ai_backend and api_config.get("selected_api"):
-            ai_backend = api_config.get("selected_api")
-            print(i18n("Using AI Backend from config: {}").format(ai_backend))
-
-        is_gaming_pipeline = (getattr(args, "pipeline_mode", "podcast") == "gaming")
-        if is_gaming_pipeline and not ai_backend:
-            ai_backend = "offline"
-        elif not ai_backend:
-            if args.skip_prompts:
-                print(i18n("No AI backend selected, defaulting to Manual."))
-                ai_backend = "manual"
-            else:
+            is_gaming_pipeline = (getattr(args, "pipeline_mode", "podcast") == "gaming")
+            if is_gaming_pipeline and not ai_backend:
+                ai_backend = "offline"
+            elif not ai_backend:
                 if args.skip_prompts:
                     print(i18n("No AI backend selected, defaulting to Manual."))
                     ai_backend = "manual"
                 else:
-                    print("\n" + i18n("Select AI Backend for Viral Analysis:"))
-                    print(i18n("1. Gemini API (Best / Recommended)"))
-                    print(i18n("2. G4F (Free / Experimental)"))
-                    print(i18n("3. Local (GGUF via llama.cpp)"))
-                    print(i18n("4. Manual (Copy/Paste Prompt)"))
-                    choice = input(i18n("Choose (1-4): ")).strip()
-                    
-                    if choice == "1":
-                        ai_backend = "gemini"
-                    elif choice == "2":
-                        ai_backend = "g4f"
-                    elif choice == "3":
-                        ai_backend = "local"
-                        # Interactive model selection for local
-                        # List models
-                        models_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
-                        if not os.path.exists(models_dir): os.makedirs(models_dir)
-                        models = [f for f in os.listdir(models_dir) if f.endswith(".gguf")]
-                        
-                        if not models:
-                            print(i18n("\nNo .gguf models found in 'models' directory."))
-                            print(i18n("Please place a module file in: {}").format(models_dir))
-                            print(i18n("Falling back to Manual..."))
-                            ai_backend = "manual"
-                        else:
-                            print(i18n("\nAvailable Models:"))
-                            for idx, m in enumerate(models):
-                                print(f"{idx+1}. {m}")
-                            
-                            try:
-                                m_idx = int(input(i18n("Select Model (Number): "))) - 1
-                                if 0 <= m_idx < len(models):
-                                    args.ai_model_name = models[m_idx] # Set global arg
-                                else:
-                                    print(i18n("Invalid selection. Using first model."))
-                                    args.ai_model_name = models[0]
-                            except:
-                                 print(i18n("Invalid input. Using first model."))
-                                 args.ai_model_name = models[0]
-                                 
-                    else:
+                    if args.skip_prompts:
+                        print(i18n("No AI backend selected, defaulting to Manual."))
                         ai_backend = "manual"
+                    else:
+                        print("\n" + i18n("Select AI Backend for Viral Analysis:"))
+                        print(i18n("1. Gemini API (Best / Recommended)"))
+                        print(i18n("2. G4F (Free / Experimental)"))
+                        print(i18n("3. Local (GGUF via llama.cpp)"))
+                        print(i18n("4. Manual (Copy/Paste Prompt)"))
+                        choice = input(i18n("Choose (1-4): ")).strip()
+                        
+                        if choice == "1":
+                            ai_backend = "gemini"
+                        elif choice == "2":
+                            ai_backend = "g4f"
+                        elif choice == "3":
+                            ai_backend = "local"
+                            # Interactive model selection for local
+                            # List models
+                            models_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
+                            if not os.path.exists(models_dir): os.makedirs(models_dir)
+                            models = [f for f in os.listdir(models_dir) if f.endswith(".gguf")]
+                            
+                            if not models:
+                                print(i18n("\nNo .gguf models found in 'models' directory."))
+                                print(i18n("Please place a module file in: {}").format(models_dir))
+                                print(i18n("Falling back to Manual..."))
+                                ai_backend = "manual"
+                            else:
+                                print(i18n("\nAvailable Models:"))
+                                for idx, m in enumerate(models):
+                                    print(f"{idx+1}. {m}")
+                                
+                                try:
+                                    m_idx = int(input(i18n("Select Model (Number): "))) - 1
+                                    if 0 <= m_idx < len(models):
+                                        args.ai_model_name = models[m_idx] # Set global arg
+                                    else:
+                                        print(i18n("Invalid selection. Using first model."))
+                                        args.ai_model_name = models[0]
+                                except:
+                                     print(i18n("Invalid input. Using first model."))
+                                     args.ai_model_name = models[0]
+                                     
+                        else:
+                            ai_backend = "manual"
 
-        api_key = args.api_key
-        # Check config for API Key if using Gemini
-        if ai_backend == "gemini" and not api_key:
-            cfg_key = api_config.get("gemini", {}).get("api_key", "")
-            if cfg_key and cfg_key != "SUA_KEY_AQUI":
-                api_key = cfg_key
-        
-        if ai_backend == "gemini" and not api_key:
-            if args.skip_prompts:
-                print(i18n("Gemini API key missing, but skip-prompts is ON. Might fail."))
-            else:
-                print(i18n("Gemini API Key not found in api_config.json or arguments."))
-                api_key = input(i18n("Enter your Gemini API Key: ")).strip()
+            api_key = args.api_key
+            # Check config for API Key if using Gemini
+            if ai_backend == "gemini" and not api_key:
+                cfg_key = api_config.get("gemini", {}).get("api_key", "")
+                if cfg_key and cfg_key != "SUA_KEY_AQUI":
+                    api_key = cfg_key
+            
+            if ai_backend == "gemini" and not api_key:
+                if args.skip_prompts:
+                    print(i18n("Gemini API key missing, but skip-prompts is ON. Might fail."))
+                else:
+                    print(i18n("Gemini API Key not found in api_config.json or arguments."))
+                    api_key = input(i18n("Enter your Gemini API Key: ")).strip()
     # Workflow & Face Config Inputs
-    workflow_choice = args.workflow
+    workflow_choice = "3" if burn_only_mode else args.workflow
     face_model = args.face_model
     face_mode = args.face_mode
     if getattr(args, "pipeline_mode", "podcast") == "gaming" and args.orientation == "9:16":
@@ -728,16 +780,23 @@ def main():
                 sys.exit(1)
                 
             print(i18n("Starting download..."), flush=True)
+            output_root = os.environ.get("VIRALCUTTER_OUTPUT_DIR", "").strip() or "VIRALS"
             if args.gdrive_file_id:
                 download_result = download_video.download_from_gdrive_file_id(
                     args.gdrive_file_id,
                     file_name=args.gdrive_file_name,
+                    base_root=output_root,
                 )
             elif is_gdrive:
-                download_result = download_video.download_from_gdrive(url)
+                download_result = download_video.download_from_gdrive(url, base_root=output_root)
             else:
                 download_subs = not args.skip_youtube_subs
-                download_result = download_video.download(url, download_subs=download_subs, quality=args.video_quality)
+                download_result = download_video.download(
+                    url,
+                    base_root=output_root,
+                    download_subs=download_subs,
+                    quality=args.video_quality,
+                )
             
             if isinstance(download_result, tuple):
                 input_video, project_folder = download_result
@@ -815,15 +874,41 @@ def main():
                 chunk_size=args.whisper_chunk_size,
                 preset_name=args.whisper_preset,
                 audio_path=cached_audio,
+                initial_prompt=args.whisper_prompt,
             )
+
+        if getattr(args, "transcribe_only", False):
+            print(i18n("Process completed! Check your results in: {}").format(project_folder), flush=True)
+            sys.exit(0)
  
         # 3. Create Viral Segments
         if workflow_choice != "3":
             # Se não carregamos 'viral_segments' lá em cima (ou se era download novo), checamos agora ou criamos
             if not viral_segments:
-                # Checagem tardia para downloads novos que por acaso ja tenham json (Ex: URL repetida)
+                use_existing_flag = getattr(args, "use_existing_segments", False)
+                manual_skip_flag = (
+                    getattr(args, "ai_backend", None) == "manual"
+                    and getattr(args, "skip_prompts", False)
+                )
                 viral_segments_file_late = os.path.join(project_folder, "viral_segments.txt")
-                if os.path.exists(viral_segments_file_late) and getattr(args, "pipeline_mode", "podcast") != "gaming":
+                legacy_flag = (
+                    os.path.exists(viral_segments_file_late)
+                    and not getattr(args, "smart_clipping", False)
+                    and getattr(args, "pipeline_mode", "podcast") != "gaming"
+                )
+                if use_existing_flag:
+                    loaded_segs, loaded_path = _load_existing_viral_segments(project_folder)
+                    if not loaded_segs or not loaded_segs.get("segments"):
+                        print(i18n("Error: --use-existing-segments specified, but no valid segments found in {}.").format(project_folder), flush=True)
+                        sys.exit(1)
+                    viral_segments = loaded_segs
+                    print(i18n("Loaded existing viral segments from {}.").format(loaded_path))
+                elif manual_skip_flag:
+                    loaded_segs, loaded_path = _load_existing_viral_segments(project_folder)
+                    if loaded_segs and loaded_segs.get("segments"):
+                        viral_segments = loaded_segs
+                        print(i18n("Loaded existing viral segments from {}.").format(loaded_path))
+                elif legacy_flag:
                     print(i18n("Found existing viral segments file at {}").format(viral_segments_file_late))
                     if args.skip_prompts:
                         print(i18n("Skipping prompts enabled. Loading existing segments."))
@@ -982,7 +1067,25 @@ def main():
                           # If alignment fails, it might crash later, but we tried. 
 
         # 3.6. Snap segment timing to sentence boundaries before cutting
-        if workflow_choice != "3" and getattr(args, "pipeline_mode", "podcast") != "gaming" and viral_segments and "segments" in viral_segments:
+        segs_for_refine = viral_segments.get("segments", []) if viral_segments else []
+        has_pre_refined = any(
+            isinstance(s, dict) and (
+                bool(s.get("segments_to_splice"))
+                or bool(s.get("sub_segments"))
+                or bool(s.get("pre_refined"))
+                or bool(s.get("sentence_snapped"))
+                or bool(s.get("roll_padded"))
+            )
+            for s in segs_for_refine
+        )
+        if (
+            workflow_choice != "3"
+            and getattr(args, "pipeline_mode", "podcast") != "gaming"
+            and not getattr(args, "smart_clipping", False)
+            and not has_pre_refined
+            and viral_segments
+            and "segments" in viral_segments
+        ):
             try:
                 viral_segments = refine_segments.refine_to_sentence_boundaries(
                     viral_segments,
@@ -1012,7 +1115,27 @@ def main():
             
             if os.path.exists(cuts_folder) and os.listdir(cuts_folder):
                 print(i18n("\nExisting cuts found in: {}").format(cuts_folder))
-                if args.skip_prompts:
+                seg_mtimes = [
+                    os.path.getmtime(os.path.join(project_folder, fname))
+                    for fname in ("viral_segments.txt", "viral_segments.json")
+                    if os.path.isfile(os.path.join(project_folder, fname))
+                ]
+                cut_mtimes = [
+                    os.path.getmtime(os.path.join(cuts_folder, f))
+                    for f in os.listdir(cuts_folder)
+                    if os.path.isfile(os.path.join(cuts_folder, f))
+                ]
+                segments_newer_than_cuts = bool(
+                    seg_mtimes and cut_mtimes and max(seg_mtimes) > min(cut_mtimes)
+                )
+
+                if getattr(args, "force_recut", False):
+                    print(i18n("Force re-cut enabled; regenerating cuts..."))
+                    cut_again_resp = "yes"
+                elif segments_newer_than_cuts:
+                    print(i18n("Viral segments updated since last cut; regenerating cuts..."))
+                    cut_again_resp = "yes"
+                elif args.skip_prompts:
                     cut_again_resp = 'no'
                 else:
                     cut_again_resp = input(i18n("Cuts already exist. Cut again? (yes/no) [default: no]: ")).strip().lower()
@@ -1096,7 +1219,8 @@ def main():
                         if f.endswith(".mp4") and "input" not in f.lower()
                     ] if os.path.exists(cuts_folder) else []
                     if getattr(args, "gaming_facecam", "auto") in ("auto", None, ""):
-                        source_vid = video_file if video_file and os.path.exists(video_file) else (os.path.join(cuts_folder, cut_files[0]) if cut_files else None)
+                        cand_video = locals().get("video_file") or input_video
+                        source_vid = cand_video if cand_video and os.path.exists(cand_video) else (os.path.join(cuts_folder, cut_files[0]) if cut_files else None)
                         if source_vid:
                             args.gaming_facecam = gaming_facecam_detector.auto_detect_facecam_box(source_vid)
 
@@ -1261,6 +1385,8 @@ def main():
                     active_speaker_motion_deadzone=args.active_speaker_motion_threshold,
                     active_speaker_motion_sensitivity=args.active_speaker_motion_sensitivity,
                     active_speaker_decay=args.active_speaker_decay,
+                    camera_transition=args.camera_transition,
+                    min_cut_hold_seconds=args.min_cut_hold,
                     segments_data=viral_segments.get("segments", []) if viral_segments else None,
                     no_face_mode=args.no_face_mode
                 )
@@ -1431,6 +1557,7 @@ def main():
                     "batch_size": args.whisper_batch_size,
                     "chunk_size": args.whisper_chunk_size,
                     "prompt_file": args.prompt_file,
+                    "whisper_prompt": args.whisper_prompt,
                 },
                 "face_config": {
                     "model": face_model,
@@ -1440,6 +1567,8 @@ def main():
                     "two_face_threshold": args.face_two_threshold,
                     "confidence_threshold": args.face_confidence_threshold,
                     "dead_zone": args.face_dead_zone,
+                    "camera_transition": args.camera_transition,
+                    "min_cut_hold_seconds": args.min_cut_hold,
                     "focus_active_speaker": args.focus_active_speaker,
                     "active_speaker_mar": args.active_speaker_mar,
                     "active_speaker_score_diff": args.active_speaker_score_diff,

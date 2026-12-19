@@ -43,6 +43,7 @@ export interface JobRunRequest {
   // Whisper & Audio
   model?: string;
   language?: string;
+  whisper_prompt?: string;
   prompt_file?: string;
   prompt_template?: string;
   whisper_preset?: string;
@@ -72,6 +73,8 @@ export interface JobRunRequest {
   face_two_threshold?: number;
   face_confidence_threshold?: number;
   face_dead_zone?: string;
+  camera_transition?: 'smooth' | 'hard_cut' | string;
+  min_cut_hold_seconds?: number;
   focus_active_speaker?: boolean;
   active_speaker_mar?: number;
   active_speaker_score_diff?: number;

@@ -103,14 +103,14 @@ def crop_and_resize_two_faces(frame, face_positions, zoom_out_factor=2.2):
     return result_frame
 
 
-def detect_face_or_body_two_faces(frame, face_detection, face_mesh, pose):
+def detect_face_or_body_two_faces(frame, face_detection, face_mesh, pose, allow_pose_fallback=True):
     # Converter a imagem para RGB
     frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
     # Processar a detecção de rosto
     results_face_detection = face_detection.process(frame_rgb)
     results_face_mesh = face_mesh.process(frame_rgb)
-    results_pose = pose.process(frame_rgb)
+    results_pose = pose.process(frame_rgb) if (allow_pose_fallback and pose is not None) else None
 
     face_positions_detection = []
     if results_face_detection.detections:
@@ -146,7 +146,7 @@ def detect_face_or_body_two_faces(frame, face_detection, face_mesh, pose):
         return face_positions_mesh
 
     # Se nenhum rosto for detectado, usar a pose para estimar o corpo
-    if results_pose.pose_landmarks:
+    if allow_pose_fallback and results_pose is not None and results_pose.pose_landmarks:
         x_coords = [lmk.x for lmk in results_pose.pose_landmarks.landmark]
         y_coords = [lmk.y for lmk in results_pose.pose_landmarks.landmark]
         x_min = int(min(x_coords) * frame.shape[1])

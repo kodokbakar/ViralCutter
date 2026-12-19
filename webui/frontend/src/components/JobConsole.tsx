@@ -507,17 +507,24 @@ export const JobConsole: React.FC<JobConsoleProps> = ({
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="text-xs text-zinc-400 block mb-1">Whisper Model</label>
+                <label htmlFor="console-whisper-model-select" className="text-xs text-zinc-400 block mb-1">Whisper Model</label>
                 <select
+                  id="console-whisper-model-select"
+                  aria-label="Whisper Model"
                   value={whisperModel}
                   onChange={(e) => setWhisperModel(e.target.value)}
                   className="w-full rounded-lg bg-zinc-950 border border-zinc-800 px-2.5 py-1.5 text-sm text-zinc-100 focus:border-red-500 focus:outline-none"
                 >
                   <option value="large-v3-turbo">large-v3-turbo</option>
+                  <option value="large-v3">large-v3</option>
                   <option value="medium">medium</option>
                   <option value="small">small</option>
                   <option value="base">base</option>
                   <option value="tiny">tiny</option>
+                  <optgroup label="Indonesian Fine-Tuned (CTranslate2)">
+                    <option value="cahya/faster-whisper-medium-id">cahya/faster-whisper-medium-id (Indonesian Medium)</option>
+                    <option value="cobrayyxx/whisper-small-indo-eng-ct2">cobrayyxx/whisper-small-indo-eng-ct2 (Indo-Eng Lightweight)</option>
+                  </optgroup>
                 </select>
               </div>
 

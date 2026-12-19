@@ -48,6 +48,7 @@ Esqueça assinaturas caras e limites de minutos. O ViralCutter oferece poder ili
 -   💾 **Qualidade & Controle**: Escolha a resolução (até 4K/Best), formate a saída e salve configurações de processamento.
 -   ⚡ **Performance**: Transcrição com "slicing" (processa 1x, corta N vezes) e suporte a instalação ultra-rápida via `uv`.
 -   🖥️ **Interface Moderna**: WebUI em Gradio, Modo Escuro, Galeria de Projetos e Editor de Legendas integrado.
+-   🔌 **Antigravity MCP (Sem API Key de IA Externa)**: Conecte um agente MCP diretamente ao ViralCutter para que o agente faça a curadoria viral, ganchos e B-roll enquanto o ViralCutter executa WhisperX, face tracking e FFmpeg localmente ou no Colab.
 
 ## Interface Web (Inspirada no Opus Clip)
 ![WebUI Home](https://github.com/user-attachments/assets/ba147149-fc5f-48fc-a03c-fc86b5dc0568)
@@ -99,6 +100,21 @@ Para rodar o ViralCutter em um computador novo, você precisa instalar os seguin
 3.  **Rodar**
     -   Duplo clique em `run_webui.bat` para abrir a interface no navegador.
     -   Ou use `python main_improved.py` para a versão CLI.
+
+## Integração Antigravity MCP (Sem API Key de IA na Nuvem)
+
+O ViralCutter inclui um servidor Model Context Protocol (MCP) integrado para controlar todo o pipeline pelo **Antigravity** (ou qualquer cliente MCP compatível) **sem precisar configurar ou pagar por chaves de API do Gemini ou OpenAI**:
+
+- **Como funciona**: O agente do Antigravity faz toda a curadoria editorial diretamente — escolhendo segmentos virais, criando `hook_title`s em caixa alta, avaliando os clipes na rubrica de 5 dimensões e planejando overlays de B-roll em HTML — enquanto o ViralCutter executa **WhisperX**, **face tracking** e renderização **FFmpeg** localmente ou no Google Colab.
+- **Local Stdio (Descoberta Automática)**: Ao abrir este repositório no Antigravity, o plugin em `.agents/plugins/viralcutter-mcp/` (`mcp_config.json` + `skills/viralcutter/SKILL.md`) é detectado automaticamente e inicia `scripts/launch_mcp.py` usando o Python da sua `.venv` local.
+- **Remoto / Google Colab (Streamable HTTP `/mcp`)**:
+  1. Inicie o ViralCutter com túnel no Colab ou em uma máquina remota com GPU:
+     ```bash
+     python -m webui.runner --colab
+     ```
+  2. Cole a URL `<public_url>/mcp` e o `VIRALCUTTER_MCP_TOKEN` exibidos no terminal na sua configuração MCP local (veja `.agents/plugins/viralcutter-mcp/mcp_config.remote.example.json`) usando `Authorization: Bearer <token>`.
+- **Prompt pronto para testar**:
+  > *"Transcreva https://www.youtube.com/watch?v=SEU_VIDEO_ID com o ViralCutter, selecione os 5 melhores momentos virais (30–60s) e renderize em 9:16 com o preset de legenda Hormozi (Classic)."*
 
 ## Exemplos de Saída
 
