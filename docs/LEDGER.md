@@ -31,6 +31,7 @@
 | `issue-29` | Fix `gap_limit` clamping pulling word `start_sec` backwards in `adjust_subtitles.py` | developer / tester / reviewer / integrator | `fix/issue-29` (cleaned) | `DONE` | Commits `7a6395f`, `2ad8ea1`, merged into `main` (`a234f7c`); Tester PASS & Reviewer APPROVE; 56 subtitle + 33 sync `pytest` passed on `main` (20 hook header passed pre-merge); Colab E2E deferred |
 | `issue-31` | Harden splice narrative validation, `refine_segments` compatibility, and clause-aware snapping | developer / tester / reviewer / integrator (Swarm) | `feat/issue-31` (cleaned) | `DONE` | Commits `1171011`, `a357a24`, `d73078a`, merged into `main` (`a90f848`); Tester PASS & Reviewer APPROVE; 122 targeted `pytest` + 2 subtests passed on `main` (`py_compile` exit 0); Colab E2E & `yt_dlp`/frontend suites deferred |
 | `issue-32` | Smooth splice A/V transitions via `filter_complex` crossfade, pause compression, and jump-cut polish | developer-2 / tester-2 / reviewer-2 / integrator-2 (Swarm) | `feat/issue-32` (cleaned) | `DONE` | Commits `f62d657`, `ddf7385`, merged into `main` (`d38abd8`); Tester PASS & Reviewer APPROVE; 147 targeted `pytest` + 2 subtests passed on `main` (`py_compile` exit 0); Colab E2E & `yt_dlp`/`fastapi`/frontend suites deferred |
+| `max-tokens-128k` | Expand cloud/custom AI `max_tokens` default from `16384` to `131072` (128K) with safe HTTP 400 fallback | orchestrator / swarm | `feat/max-tokens-128k` / `.worktrees/max-tokens-128k` | `WIP` | Planning dispatched via native Swarm |
 
 Status: `TODO` · `WIP` · `BLOCKED` · `DONE`
 
