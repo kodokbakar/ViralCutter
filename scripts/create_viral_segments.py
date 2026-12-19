@@ -701,10 +701,49 @@ def call_g4f(prompt, model_name="gpt-4o-mini", timeout=None, max_retries=3):
     print(f"Falha crítica após {max_retries} tentativas no G4F.")
     return "{}"
 
-def call_custom_api(prompt, base_url, api_key="", model_name="gpt-4o-mini", timeout=360, max_tokens=16384, response_mime_type=None, max_retries: int = 1):
+DEFAULT_CUSTOM_API_MAX_TOKENS = 131072
+_CUSTOM_API_MAX_TOKENS_FALLBACKS = (65536, 16384)
+_MAX_TOKENS_ERROR_KEYS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+_MAX_TOKENS_LIMIT_PATTERNS = (
+    re.compile(r"\[\s*\d+\s*,\s*(\d+(?:,\d{3})*)\s*\]", re.IGNORECASE),
+    re.compile(r"less\s+than\s+or\s+equal\s+to\s+(\d+(?:,\d{3})*)", re.IGNORECASE),
+    re.compile(r"at\s+most\s+(\d+(?:,\d{3})*)", re.IGNORECASE),
+    re.compile(r"cannot\s+exceed\s+(\d+(?:,\d{3})*)", re.IGNORECASE),
+    re.compile(
+        r"maximum\s+(?:allowed\s+)?(?:output\s+)?tokens?(?:\s+(?:is|of|:))?\s+(\d+(?:,\d{3})*)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"exceeds\b[^\n]{0,80}?(?:limit|max\w*)\s+(?:of\s+)?(\d+(?:,\d{3})*)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bmax(?:_completion|_output)?(?:_tokens|\s+tokens)?\s*(?:<=|is|:)\s*(\d+(?:,\d{3})*)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"<=\s*(\d+(?:,\d{3})*)", re.IGNORECASE),
+)
+
+
+def _extract_max_tokens_limit(error_text: str, current_max: int) -> Optional[int]:
+    """Extract an explicit upper bound for max_tokens from a provider 400 error body."""
+    if not error_text:
+        return None
+    for pattern in _MAX_TOKENS_LIMIT_PATTERNS:
+        for match in pattern.finditer(error_text):
+            try:
+                limit = int(match.group(1).replace(",", ""))
+            except ValueError:
+                continue
+            if 1 <= limit < current_max:
+                return limit
+    return None
+
+
+def call_custom_api(prompt, base_url, api_key="", model_name="gpt-4o-mini", timeout=360, max_tokens=DEFAULT_CUSTOM_API_MAX_TOKENS, response_mime_type=None, max_retries: int = 1):
     """
     Calls any OpenAI-compatible API endpoint (Ollama, LM Studio, vLLM, Groq, DeepSeek, OpenAI, etc.).
-    Supports structured JSON mode, 400 response_format fallback, exponential jitter retries, and session pooling.
+    Supports structured JSON mode, 400 response_format/max_tokens fallback, exponential jitter retries, and session pooling.
     """
     import requests
     base_url = str(base_url or "").strip().rstrip("/")
@@ -728,7 +767,7 @@ def call_custom_api(prompt, base_url, api_key="", model_name="gpt-4o-mini", time
             {"role": "user", "content": prompt}
         ],
         "temperature": 0.5,
-        "max_tokens": max_tokens or 16384,
+        "max_tokens": max_tokens or DEFAULT_CUSTOM_API_MAX_TOKENS,
     }
     if response_mime_type == "application/json":
         payload["response_format"] = {"type": "json_object"}
@@ -742,18 +781,53 @@ def call_custom_api(prompt, base_url, api_key="", model_name="gpt-4o-mini", time
 
     max_retries = max(1, int(max_retries or 1))
     retryable_status_codes = {429, 500, 502, 503, 504}
+    tried_rf = False
+    tried_max_tokens = set()
+    max_tokens_fallbacks_used = 0
+    max_tokens_fallback_cap = len(_CUSTOM_API_MAX_TOKENS_FALLBACKS)
 
     for attempt in range(1, max_retries + 1):
         try:
             response = _do_post(payload)
 
-            # Strategy 5: 400 response_format fallback
-            if response.status_code == 400 and "response_format" in payload:
+            # Strategy 5: bounded HTTP 400 fallbacks (response_format and max_tokens)
+            while response.status_code == 400:
                 resp_text = str(getattr(response, "text", "") or "")
-                if "response_format" in resp_text.lower():
+                resp_lower = resp_text.lower()
+
+                if not tried_rf and "response_format" in payload and "response_format" in resp_lower:
+                    tried_rf = True
                     print("[WARN] Custom API rejected response_format: retrying once without it.", flush=True)
                     payload.pop("response_format", None)
                     response = _do_post(payload)
+                    continue
+
+                if (
+                    "max_tokens" in payload
+                    and max_tokens_fallbacks_used < max_tokens_fallback_cap
+                    and any(key in resp_lower for key in _MAX_TOKENS_ERROR_KEYS)
+                ):
+                    current_max = payload["max_tokens"]
+                    tried_max_tokens.add(current_max)
+                    next_val = _extract_max_tokens_limit(resp_text, current_max)
+                    if next_val is None or next_val in tried_max_tokens:
+                        candidates = [
+                            val for val in _CUSTOM_API_MAX_TOKENS_FALLBACKS
+                            if val < current_max and val not in tried_max_tokens
+                        ]
+                        next_val = max(candidates) if candidates else None
+                    if next_val is not None:
+                        tried_max_tokens.add(next_val)
+                        max_tokens_fallbacks_used += 1
+                        print(
+                            f"[WARN] Custom API rejected max_tokens={current_max}: retrying with max_tokens={next_val}.",
+                            flush=True,
+                        )
+                        payload["max_tokens"] = next_val
+                        response = _do_post(payload)
+                        continue
+
+                break
 
             if response.status_code == 200:
                 data = response.json()
@@ -1467,7 +1541,7 @@ OUTPUT JSON ONLY:
                     base_url=base_url,
                     api_key=api_key,
                     model_name=model_name,
-                    max_tokens=16384,
+                    max_tokens=DEFAULT_CUSTOM_API_MAX_TOKENS,
                     response_mime_type="application/json",
                     max_retries=3,
                 )
