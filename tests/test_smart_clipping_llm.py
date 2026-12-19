@@ -169,7 +169,7 @@ def test_query_ai_backend_default_preservation():
         k = mock_custom.call_args[1]
         assert "timeout" not in k
         assert "response_mime_type" not in k
-        assert k.get("max_tokens") == 16384
+        assert k.get("max_tokens") == 131072
 
     with patch("scripts.create_viral_segments.call_gemini", return_value="ok") as mock_gemini:
         query_ai_backend("prompt", ai_backend="gemini", api_key="test-key")

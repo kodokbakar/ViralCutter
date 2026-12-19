@@ -895,7 +895,7 @@ def query_ai_backend(
                 "base_url": base_url or "http://localhost:11434/v1",
                 "api_key": api_key or "",
                 "model_name": ai_model_name or "gpt-4o-mini",
-                "max_tokens": max_tokens if max_tokens is not None else 16384,
+                "max_tokens": max_tokens if max_tokens is not None else create_viral_segments.DEFAULT_CUSTOM_API_MAX_TOKENS,
             }
             if timeout is not None:
                 kwargs["timeout"] = timeout

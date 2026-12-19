@@ -102,7 +102,7 @@ def test_call_custom_api_max_tokens_default():
         assert result == '{"segments": []}'
         payload = mock_post.call_args[1].get("json", {})
         # Verify expanded token limit
-        assert payload.get("max_tokens") == 16384
+        assert payload.get("max_tokens") == 131072
 
 
 def test_clean_json_response_strips_unclosed_think_tags():
@@ -235,3 +235,112 @@ def test_call_custom_api_non_200_and_timeout_errors():
     with patch("requests.post", side_effect=requests.exceptions.Timeout("Read timed out")):
         with pytest.raises(requests.exceptions.Timeout):
             call_custom_api("prompt", base_url="http://localhost:11434/v1", timeout=8.0)
+
+
+@pytest.mark.parametrize(
+    "error_text,expected_limit",
+    [
+        ("Invalid max_tokens: must be <= 8192", 8192),
+        ("Invalid parameter 'max_tokens': must be in range [1, 32768]", 32768),
+        ("max_output_tokens exceeds maximum output tokens of 65536", 65536),
+    ],
+)
+def test_call_custom_api_400_max_tokens_extracts_limit(error_text, expected_limit):
+    mock_resp_400 = MagicMock()
+    mock_resp_400.status_code = 400
+    mock_resp_400.text = error_text
+
+    mock_resp_200 = MagicMock()
+    mock_resp_200.status_code = 200
+    mock_resp_200.json.return_value = {
+        "choices": [{"message": {"content": '{"segments": []}'}}]
+    }
+
+    with patch("requests.post", side_effect=[mock_resp_400, mock_resp_200]) as mock_post:
+        result = call_custom_api(
+            prompt="Hello",
+            base_url="http://localhost:11434/v1",
+            max_retries=1,
+        )
+        assert result == '{"segments": []}'
+        assert mock_post.call_count == 2
+        assert mock_post.call_args_list[0][1]["json"]["max_tokens"] == 131072
+        assert mock_post.call_args_list[1][1]["json"]["max_tokens"] == expected_limit
+
+
+def test_call_custom_api_400_max_tokens_step_down_fallback():
+    def _resp_400():
+        r = MagicMock()
+        r.status_code = 400
+        r.text = "Invalid max_tokens: 131072"
+        return r
+
+    mock_resp_200 = MagicMock()
+    mock_resp_200.status_code = 200
+    mock_resp_200.json.return_value = {
+        "choices": [{"message": {"content": "ok"}}]
+    }
+
+    # 1-step success: 131072 -> 65536
+    with patch("requests.post", side_effect=[_resp_400(), mock_resp_200]) as mock_post:
+        assert call_custom_api("hi", base_url="http://localhost:11434/v1", max_retries=1) == "ok"
+        assert mock_post.call_count == 2
+        assert [c[1]["json"]["max_tokens"] for c in mock_post.call_args_list] == [131072, 65536]
+
+    # 2-step success: 131072 -> 65536 -> 16384
+    with patch("requests.post", side_effect=[_resp_400(), _resp_400(), mock_resp_200]) as mock_post:
+        assert call_custom_api("hi", base_url="http://localhost:11434/v1", max_retries=1) == "ok"
+        assert mock_post.call_count == 3
+        assert [c[1]["json"]["max_tokens"] for c in mock_post.call_args_list] == [131072, 65536, 16384]
+
+    # Terminal RuntimeError after 2 step-downs (3 total calls)
+    with patch("requests.post", side_effect=[_resp_400(), _resp_400(), _resp_400()]) as mock_post:
+        with pytest.raises(RuntimeError, match=r"Custom API failed \(400\)"):
+            call_custom_api("hi", base_url="http://localhost:11434/v1", max_retries=1)
+        assert mock_post.call_count == 3
+        assert [c[1]["json"]["max_tokens"] for c in mock_post.call_args_list] == [131072, 65536, 16384]
+
+
+def test_call_custom_api_400_response_format_and_max_tokens_combined():
+    mock_resp_rf = MagicMock()
+    mock_resp_rf.status_code = 400
+    mock_resp_rf.text = "Invalid request: unsupported field 'response_format'"
+
+    mock_resp_mt = MagicMock()
+    mock_resp_mt.status_code = 400
+    mock_resp_mt.text = "max_tokens must be less than or equal to 16384"
+
+    mock_resp_200 = MagicMock()
+    mock_resp_200.status_code = 200
+    mock_resp_200.json.return_value = {
+        "choices": [{"message": {"content": '{"ok": true}'}}]
+    }
+
+    with patch("requests.post", side_effect=[mock_resp_rf, mock_resp_mt, mock_resp_200]) as mock_post:
+        result = call_custom_api(
+            prompt="give json",
+            base_url="http://localhost:11434/v1",
+            response_mime_type="application/json",
+            max_retries=1,
+        )
+        assert result == '{"ok": true}'
+        assert mock_post.call_count == 3
+        final_payload = mock_post.call_args_list[2][1]["json"]
+        assert "response_format" not in final_payload
+        assert final_payload["max_tokens"] == 16384
+
+
+def test_call_custom_api_400_small_max_tokens_unparseable_not_retried():
+    mock_resp_400 = MagicMock()
+    mock_resp_400.status_code = 400
+    mock_resp_400.text = "Invalid max_tokens"
+
+    with patch("requests.post", return_value=mock_resp_400) as mock_post:
+        with pytest.raises(RuntimeError, match=r"Custom API failed \(400\)"):
+            call_custom_api(
+                prompt="hi",
+                base_url="http://localhost:11434/v1",
+                max_tokens=1024,
+                max_retries=1,
+            )
+        assert mock_post.call_count == 1
