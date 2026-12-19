@@ -181,7 +181,24 @@ def check_nvenc_support():
     except (subprocess.CalledProcessError, FileNotFoundError):
         return False
 
-def cut(segments, project_folder="tmp", skip_video=False):
+def cut(
+    segments,
+    project_folder="tmp",
+    skip_video=False,
+    audio_fade_ms=None,
+    punch_in_zoom=None,
+    punch_in_scale=None,
+    j_cut_sec=None,
+    l_cut_sec=None,
+):
+    default_splice_opts = {
+        "audio_fade_ms": audio_fade_ms,
+        "punch_in_zoom": punch_in_zoom,
+        "punch_in_scale": punch_in_scale,
+        "j_cut_sec": j_cut_sec,
+        "l_cut_sec": l_cut_sec,
+    }
+
     def generate_segments(response, project_folder, skip_video):
         if not check_nvenc_support():
             print("NVENC is not supported on this system. Falling back to libx264.")
@@ -291,12 +308,21 @@ def cut(segments, project_folder="tmp", skip_video=False):
             if not skip_video:
                 if sub_slices and isinstance(sub_slices, list) and len(sub_slices) > 1:
                     from scripts.smart_clipping import splice_topic_segments
+                    splice_kwargs = {"video_codec": video_codec}
+                    for opt_key, opt_val in default_splice_opts.items():
+                        resolved_val = opt_val
+                        if resolved_val is None:
+                            resolved_val = segment.get(opt_key)
+                        if resolved_val is None and isinstance(response, dict):
+                            resolved_val = response.get(opt_key)
+                        if resolved_val is not None:
+                            splice_kwargs[opt_key] = resolved_val
                     try:
                         splice_topic_segments(
                             input_file,
                             [(float(s), float(e)) for s, e in sub_slices],
                             output_path,
-                            video_codec=video_codec,
+                            **splice_kwargs,
                         )
                         print(f"Generated spliced segment: {output_filename}", flush=True)
                     except Exception as e:

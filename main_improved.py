@@ -301,6 +301,12 @@ def build_parser():
     parser.add_argument("--smart-snap-margin", type=float, default=0.05, help="Word snapping safety margin in seconds (default: 0.05)")
     parser.add_argument("--smart-remove-dead-air", action="store_true", help="Auto jump-cut awkward silence between words")
     parser.add_argument("--smart-silence-threshold", type=float, default=0.6, help="Silence threshold in seconds to trigger jump-cut (default: 0.6)")
+    parser.add_argument("--smart-target-pause", type=float, default=0.18, help="Target residual pause duration in seconds when compressing dead air (default: 0.18)")
+    parser.add_argument("--smart-audio-energy-guard", action=argparse.BooleanOptionalAction, default=True, help="Preserve pauses containing audible non-speech audio such as laughter or sighs")
+    parser.add_argument("--smart-audio-fade-ms", type=float, default=20.0, help="Micro audio fade duration in ms at splice boundaries (default: 20.0, 0 disables)")
+    parser.add_argument("--smart-punch-in-zoom", action="store_true", help="Apply subtle alternating punch-in zoom on odd spliced sub-segments")
+    parser.add_argument("--smart-j-cut", type=float, default=0.0, help="Subtle J-cut audio pre-roll duration in seconds across splice boundaries (default: 0.0)")
+    parser.add_argument("--smart-l-cut", type=float, default=0.0, help="Subtle L-cut audio carry-over duration in seconds across splice boundaries (default: 0.0)")
     parser.add_argument(
         "--watermark-mode",
         choices=[
@@ -998,6 +1004,15 @@ def main():
                             num_segments=num_segments,
                             chunk_size_arg=args.chunk_size,
                             prompt_file_arg=args.prompt_file,
+                            viral_mode=viral_mode,
+                            themes=themes,
+                            target_pause=args.smart_target_pause,
+                            audio_energy_guard=args.smart_audio_energy_guard,
+                            audio_path=cached_audio,
+                            audio_fade_ms=args.smart_audio_fade_ms,
+                            punch_in_zoom=args.smart_punch_in_zoom,
+                            j_cut_sec=args.smart_j_cut,
+                            l_cut_sec=args.smart_l_cut,
                         )
                     else:
                         print(i18n("Creating viral segments using {}...").format(ai_backend.upper()), flush=True)
@@ -1082,9 +1097,7 @@ def main():
                     post_roll=args.post_roll,
                 )
 
-                viral_segments_file = os.path.join(project_folder, "viral_segments.txt")
-                with open(viral_segments_file, "w", encoding="utf-8") as f:
-                    json.dump(viral_segments, f, indent=4, ensure_ascii=False)
+                save_json.save_viral_segments(viral_segments, project_folder=project_folder)
 
                 print(i18n("Segment timings snapped to sentence boundaries."))
             except Exception as e:
@@ -1136,7 +1149,15 @@ def main():
             else:
                 print(i18n("Cutting segments..."), flush=True)
 
-            cut_segments.cut(viral_segments, project_folder=project_folder, skip_video=skip_cutting)
+            cut_segments.cut(
+                viral_segments,
+                project_folder=project_folder,
+                skip_video=skip_cutting,
+                audio_fade_ms=args.smart_audio_fade_ms,
+                punch_in_zoom=args.smart_punch_in_zoom,
+                j_cut_sec=args.smart_j_cut,
+                l_cut_sec=args.smart_l_cut,
+            )
         
         # 5. Workflow Check
         if workflow_choice == "2":
