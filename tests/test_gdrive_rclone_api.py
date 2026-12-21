@@ -367,3 +367,76 @@ def test_transfer_manager_bounded_history(tmp_path):
 
     with mgr._registry_lock:
         assert len(mgr._transfers) <= 2
+
+
+def test_terminate_proc_group_and_cancel_timeout_without_sigkill(tmp_path):
+    """Regression: Windows has no signal.SIGKILL; cancel must still terminate/kill."""
+    import asyncio
+    import signal
+
+    from webui.backend.core.gdrive_transfer_manager import (
+        GDriveTransfer,
+        _terminate_proc_group,
+    )
+
+    proc = MagicMock()
+    proc.pid = 999999
+    proc.poll.return_value = None
+
+    _terminate_proc_group(proc, signal.SIGTERM)
+    assert proc.terminate.called
+
+    mgr = GDriveTransferManager()
+    tx = GDriveTransfer(
+        transfer_id="tx_hang",
+        mode="rclone",
+        remote="gdrive",
+        remote_path="hang.mp4",
+        dest_path=tmp_path / "hang.mp4",
+        project_folder=tmp_path,
+    )
+    tx.process = proc
+    tx.status = "running"
+    with mgr._registry_lock:
+        mgr._transfers[tx.transfer_id] = tx
+        mgr._order.append(tx.transfer_id)
+
+    res = asyncio.run(mgr.cancel_transfer("tx_hang", timeout=0.05))
+    assert res is not None
+    status_resp, cancelled_now = res
+    assert cancelled_now is True
+    assert status_resp.status == "cancelled"
+    assert proc.kill.called
+
+
+def test_cancel_before_spawn_prevents_popen(tmp_path):
+    """Cancelling a queued transfer before the worker spawns must skip Popen."""
+    import asyncio
+
+    from webui.backend.core.gdrive_transfer_manager import GDriveTransfer
+
+    mgr = GDriveTransferManager()
+    tx = GDriveTransfer(
+        transfer_id="tx_pre_cancel",
+        mode="rclone",
+        remote="gdrive",
+        remote_path="early.mp4",
+        dest_path=tmp_path / "early.mp4",
+        project_folder=tmp_path,
+    )
+    with mgr._registry_lock:
+        mgr._transfers[tx.transfer_id] = tx
+        mgr._order.append(tx.transfer_id)
+
+    res = asyncio.run(mgr.cancel_transfer("tx_pre_cancel"))
+    assert res is not None
+    status_resp, cancelled_now = res
+    assert cancelled_now is True
+    assert status_resp.status == "cancelled"
+
+    with patch("webui.backend.core.gdrive_transfer_manager.subprocess.Popen") as mock_popen:
+        mgr._run_transfer_worker(tx, ["rclone", "copyto", "gdrive:early.mp4", str(tx.part_path)])
+
+    mock_popen.assert_not_called()
+    assert tx.to_status_response().status == "cancelled"
+    assert not tx.part_path.exists()
