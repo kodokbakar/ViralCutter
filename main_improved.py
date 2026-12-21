@@ -818,6 +818,7 @@ def main():
             )
  
         # 3. Create Viral Segments
+        facecam_auto_detected_path = None
         if workflow_choice != "3":
             # Se não carregamos 'viral_segments' lá em cima (ou se era download novo), checamos agora ou criamos
             if not viral_segments:
@@ -886,6 +887,7 @@ def main():
                         if (facecam_crop == "auto" or not facecam_crop) and video_file:
                             facecam_crop = gaming_facecam_detector.auto_detect_facecam_box(video_file)
                             args.gaming_facecam = facecam_crop
+                            facecam_auto_detected_path = os.path.abspath(video_file)
                         viral_segments = gaming_scorer.run_gaming_clipping_pipeline(
                             video_path=video_file,
                             project_folder=project_folder,
@@ -1097,7 +1099,7 @@ def main():
                     ] if os.path.exists(cuts_folder) else []
                     if getattr(args, "gaming_facecam", "auto") in ("auto", None, ""):
                         source_vid = video_file if video_file and os.path.exists(video_file) else (os.path.join(cuts_folder, cut_files[0]) if cut_files else None)
-                        if source_vid:
+                        if source_vid and os.path.abspath(source_vid) != facecam_auto_detected_path:
                             args.gaming_facecam = gaming_facecam_detector.auto_detect_facecam_box(source_vid)
 
                     can_single_pass_subs = (

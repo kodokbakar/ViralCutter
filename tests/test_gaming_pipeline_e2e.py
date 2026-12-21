@@ -856,3 +856,90 @@ def test_main_improved_facecam_fallback_during_split_render(tmp_path, monkeypatc
     main_improved.main()
 
     assert captured_render_kwargs.get("facecam_box") == detected_box
+
+
+def test_main_improved_facecam_auto_detect_not_repeated_on_none(tmp_path, monkeypatch):
+    project_dir = tmp_path / "proj_facecam_none"
+    project_dir.mkdir()
+
+    video_file = project_dir / "input.mp4"
+    video_file.write_bytes(b"dummy video")
+
+    transcript_file = project_dir / "input.json"
+    transcript_file.write_text(
+        json.dumps({
+            "language": "id",
+            "segments": [
+                {
+                    "start": 0.0,
+                    "end": 30.0,
+                    "words": [{"word": "mantap", "start": 5.0, "end": 5.5}]
+                }
+            ]
+        }),
+        encoding="utf-8"
+    )
+
+    test_argv = [
+        "main_improved.py",
+        "--project-path", str(project_dir),
+        "--pipeline-mode", "gaming",
+        "--gaming-facecam", "auto",
+        "--workflow", "1",
+        "--skip-prompts",
+    ]
+
+    monkeypatch.setattr(sys, "argv", test_argv)
+    monkeypatch.setattr("scripts.transcribe_video.transcribe", lambda *args, **kwargs: ("dummy.srt", "dummy.tsv"))
+    monkeypatch.setattr("scripts.transcribe_video.get_audio_duration", lambda *args, **kwargs: 30.0)
+
+    cuts_dir = project_dir / "cuts"
+    def mock_cut(*args, **kwargs):
+        cuts_dir.mkdir(parents=True, exist_ok=True)
+        (cuts_dir / "output000.mp4").write_bytes(b"dummy cut video")
+    monkeypatch.setattr("scripts.cut_segments.cut", mock_cut)
+
+    from scripts import gaming_facecam_detector, gaming_split
+    detect_calls = []
+    def mock_auto_detect(path, *args, **kwargs):
+        detect_calls.append(path)
+        return None
+    monkeypatch.setattr(gaming_facecam_detector, "auto_detect_facecam_box", mock_auto_detect)
+    monkeypatch.setattr(gaming_split, "is_vertical_video", lambda *args, **kwargs: False)
+
+    captured_pipeline_kwargs = {}
+    def mock_pipeline(**kwargs):
+        captured_pipeline_kwargs.update(kwargs)
+        return {
+            "segments": [
+                {
+                    "start_time": 0.0,
+                    "end_time": 20.0,
+                    "duration": 20.0,
+                    "score": 85,
+                    "title": "HOOK",
+                    "hook_title": "HOOK",
+                    "rubric": {"audio_dynamics": 8.0, "hook_strength": 8.0}
+                }
+            ]
+        }
+    monkeypatch.setattr(gaming_scorer, "run_gaming_clipping_pipeline", mock_pipeline)
+
+    captured_render_kwargs = {}
+    def mock_render(**kwargs):
+        captured_render_kwargs.update(kwargs)
+        out_p = kwargs.get("output_path")
+        if out_p:
+            with open(out_p, "wb") as f:
+                f.write(b"processed")
+    monkeypatch.setattr(gaming_split, "render_gaming_split_clip", mock_render)
+
+    monkeypatch.setattr("scripts.adjust_subtitles.adjust", lambda *args, **kwargs: None)
+    monkeypatch.setattr("scripts.burn_subtitles.burn", lambda *args, **kwargs: None)
+
+    main_improved.main()
+
+    assert len(detect_calls) == 1
+    assert captured_pipeline_kwargs.get("facecam_crop") is None
+    assert "facecam_box" in captured_render_kwargs
+    assert captured_render_kwargs["facecam_box"] is None

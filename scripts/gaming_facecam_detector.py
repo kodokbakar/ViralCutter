@@ -17,6 +17,33 @@ FACECAM_QUADRANTS: Dict[str, str] = {
 }
 DEFAULT_FACECAM_BOX = FACECAM_QUADRANTS["top-right"]
 
+_CACHED_CUDA_ORT: Optional[bool] = None
+
+
+def _has_cuda_onnxruntime() -> bool:
+    """Checks once whether onnxruntime exposes CUDAExecutionProvider without loading models."""
+    global _CACHED_CUDA_ORT
+    if _CACHED_CUDA_ORT is not None:
+        return _CACHED_CUDA_ORT
+    try:
+        import onnxruntime as ort
+        _CACHED_CUDA_ORT = "CUDAExecutionProvider" in ort.get_available_providers()
+    except Exception:
+        _CACHED_CUDA_ORT = False
+    return _CACHED_CUDA_ORT
+
+
+def _load_haar_cascade(cv2: Any) -> Any:
+    """Loads OpenCV's frontal-face Haar cascade if available."""
+    if hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data") and hasattr(cv2.data, "haarcascades"):
+        cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+        if os.path.exists(cascade_path):
+            try:
+                return cv2.CascadeClassifier(cascade_path)
+            except Exception:
+                return None
+    return None
+
 
 def is_remote_or_fuse_path(video_path: Optional[str]) -> bool:
     """
@@ -236,22 +263,55 @@ def auto_detect_facecam_quadrant(
         step = total_frames / (num_samples + 1)
         frame_indices = [int((i + 1) * step) for i in range(num_samples)]
 
+        use_cuda_ort = _has_cuda_onnxruntime()
         face_cascade = None
-        if hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data") and hasattr(cv2.data, "haarcascades"):
-            cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
-            if os.path.exists(cascade_path):
-                try:
-                    face_cascade = cv2.CascadeClassifier(cascade_path)
-                except Exception:
-                    face_cascade = None
-
+        haar_attempted = False
         insight_app = None
-        if face_cascade is None:
+
+        if use_cuda_ort:
             try:
                 from scripts.face_detection_insightface import init_insightface
                 insight_app = init_insightface()
             except Exception:
                 insight_app = None
+        else:
+            face_cascade = _load_haar_cascade(cv2)
+            haar_attempted = True
+            if face_cascade is None:
+                try:
+                    from scripts.face_detection_insightface import init_insightface
+                    insight_app = init_insightface()
+                except Exception:
+                    insight_app = None
+
+        def _detect_with_haar(frame: Any) -> List[Tuple[float, float]]:
+            centers: List[Tuple[float, float]] = []
+            if face_cascade is None:
+                return centers
+            try:
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                det_faces = face_cascade.detectMultiScale(gray, 1.1, 3, minSize=(20, 20))
+                for fx, fy, fw, fh in det_faces:
+                    cx = (fx + fw / 2.0) / width
+                    cy = (fy + fh / 2.0) / height
+                    centers.append((cx, cy))
+            except Exception:
+                pass
+            return centers
+
+        def _detect_with_insightface(frame: Any) -> List[Tuple[float, float]]:
+            centers: List[Tuple[float, float]] = []
+            if insight_app is None:
+                return centers
+            try:
+                faces = insight_app.get(frame)
+                for f in faces:
+                    cx = ((f.bbox[0] + f.bbox[2]) / 2.0) / width
+                    cy = ((f.bbox[1] + f.bbox[3]) / 2.0) / height
+                    centers.append((cx, cy))
+            except Exception:
+                pass
+            return centers
 
         votes: Dict[str, int] = {"top-right": 0, "top-left": 0, "bottom-left": 0, "bottom-right": 0}
 
@@ -261,27 +321,17 @@ def auto_detect_facecam_quadrant(
             if not ret or frame is None:
                 continue
 
-            detected_centers = []
-            if face_cascade is not None:
-                try:
-                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                    det_faces = face_cascade.detectMultiScale(gray, 1.1, 3, minSize=(20, 20))
-                    for fx, fy, fw, fh in det_faces:
-                        cx = (fx + fw / 2.0) / width
-                        cy = (fy + fh / 2.0) / height
-                        detected_centers.append((cx, cy))
-                except Exception:
-                    pass
-
-            if not detected_centers and insight_app is not None:
-                try:
-                    faces = insight_app.get(frame)
-                    for f in faces:
-                        cx = ((f.bbox[0] + f.bbox[2]) / 2.0) / width
-                        cy = ((f.bbox[1] + f.bbox[3]) / 2.0) / height
-                        detected_centers.append((cx, cy))
-                except Exception:
-                    pass
+            if use_cuda_ort:
+                detected_centers = _detect_with_insightface(frame)
+                if not detected_centers:
+                    if not haar_attempted:
+                        face_cascade = _load_haar_cascade(cv2)
+                        haar_attempted = True
+                    detected_centers = _detect_with_haar(frame)
+            else:
+                detected_centers = _detect_with_haar(frame)
+                if not detected_centers:
+                    detected_centers = _detect_with_insightface(frame)
 
             for cx, cy in detected_centers:
                 if cx >= 0.5 and cy < 0.5:
@@ -310,14 +360,16 @@ def auto_detect_facecam_quadrant(
 
 def auto_detect_facecam_box(
     video_path: str,
-    sample_sec: float = 5.0,
+    sample_frames: int = 5,
     min_votes: int = 1,
 ) -> Optional[str]:
     """
     Returns normalized facecam crop box string for video_path by detecting face quadrant,
     or None if no facecam detected.
     """
-    _quadrant, box_str = auto_detect_facecam_quadrant(video_path, min_votes=min_votes)
+    _quadrant, box_str = auto_detect_facecam_quadrant(
+        video_path, sample_frames=sample_frames, min_votes=min_votes
+    )
     return box_str
 def _safe_float(val: Any, default: Optional[float] = 0.0) -> Optional[float]:
     """Safely converts input to float, guarding against None, bool, NaN, and Inf."""
