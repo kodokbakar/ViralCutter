@@ -1063,3 +1063,142 @@ def test_load_rms_cache_corrupt_structures_and_non_numeric(tmp_path):
         encoding="utf-8",
     )
     assert load_rms_cache(str(cache_dir)) is None
+
+
+def test_overlap_add_convolve_same_parity_matrix():
+    from scripts.gaming_audio_detector import _overlap_add_convolve_same
+    import numpy as np
+
+    rng = np.random.default_rng(42)
+    n_values = [1, 2, 50, 51, 100, 101, 102, 1600, 8091, 8092, 8093, 16184, 20001]
+    k_values = [1, 2, 3, 100, 101, 501]
+
+    for k in k_values:
+        h = rng.normal(0.0, 0.25, size=k).astype(np.float32)
+        for n in n_values:
+            x = rng.normal(0.0, 1000.0, size=n).astype(np.float32)
+            expected = np.convolve(x, h, mode="same")
+            actual = _overlap_add_convolve_same(x, h)
+            assert actual.shape == expected.shape, f"shape mismatch for n={n}, k={k}"
+            assert actual.dtype == expected.dtype, f"dtype mismatch for n={n}, k={k}"
+            assert np.allclose(actual, expected, rtol=1e-4, atol=1e-2), (
+                f"value mismatch for n={n}, k={k}"
+            )
+
+
+def test_overlap_add_convolve_same_tiny_final_chunk():
+    import math
+    from scripts.gaming_audio_detector import _overlap_add_convolve_same
+    import numpy as np
+
+    rng = np.random.default_rng(123)
+    k = 101
+    n_fft = 1 << int(math.ceil(math.log2(max(8192, 4 * k))))
+    step = n_fft - (k - 1)
+    h = rng.normal(0.0, 0.2, size=k).astype(np.float32)
+
+    for n in (step + 7, 2 * step + 7):
+        x = rng.normal(0.0, 500.0, size=n).astype(np.float32)
+        expected = np.convolve(x, h, mode="same")
+        actual = _overlap_add_convolve_same(x, h)
+        assert actual.shape == expected.shape
+        assert actual.dtype == expected.dtype
+        assert np.allclose(actual, expected, rtol=1e-4, atol=1e-2)
+
+
+def test_overlap_add_convolve_same_dtypes_and_empty():
+    from scripts.gaming_audio_detector import _overlap_add_convolve_same
+    import numpy as np
+
+    rng = np.random.default_rng(7)
+    n = 10000
+    k = 101
+
+    for x_dtype, h_dtype in [
+        (np.float32, np.float32),
+        (np.float64, np.float64),
+        (np.float64, np.float32),
+        (np.int16, np.float32),
+    ]:
+        if np.issubdtype(x_dtype, np.integer):
+            x = rng.integers(-5000, 5000, size=n, dtype=x_dtype)
+        else:
+            x = rng.normal(0.0, 1000.0, size=n).astype(x_dtype)
+        h = rng.normal(0.0, 0.2, size=k).astype(h_dtype)
+        expected = np.convolve(x, h, mode="same")
+        actual = _overlap_add_convolve_same(x, h)
+        assert actual.dtype == expected.dtype
+        assert actual.shape == expected.shape
+        assert np.allclose(actual, expected, rtol=1e-4, atol=1e-2)
+
+    # Empty input returns empty array unchanged
+    empty = np.array([], dtype=np.float32)
+    h = rng.normal(0.0, 0.2, size=k).astype(np.float32)
+    assert len(_overlap_add_convolve_same(empty, h)) == 0
+
+
+def test_apply_fir_bandpass_parity_multitone_and_noise():
+    from scripts.gaming_audio_detector import _design_fir_bandpass, _apply_fir_bandpass
+    import numpy as np
+
+    sr = 16000
+    n = 32000  # 2s -> spans multiple FFT chunks
+    t = np.arange(n, dtype=np.float32) / sr
+    rng = np.random.default_rng(99)
+    sig = (
+        1000.0 * np.sin(2 * np.pi * 50.0 * t)
+        + 1500.0 * np.sin(2 * np.pi * 400.0 * t)
+        + 2000.0 * np.sin(2 * np.pi * 1000.0 * t)
+        + 1200.0 * np.sin(2 * np.pi * 2500.0 * t)
+        + 800.0 * np.sin(2 * np.pi * 6000.0 * t)
+        + rng.normal(0.0, 300.0, size=n)
+    ).astype(np.float32)
+
+    h = _design_fir_bandpass(low_cut=200, high_cut=3500, sample_rate=sr, num_taps=101)
+    expected = np.convolve(sig, h, mode="same")
+    actual = _apply_fir_bandpass(sig, low_cut=200, high_cut=3500, sample_rate=sr, num_taps=101)
+
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    assert np.allclose(actual, expected, rtol=1e-4, atol=1e-2)
+
+
+def test_extract_audio_rms_curve_direct_wav_bandpass_parity(tmp_path):
+    import wave
+    import numpy as np
+    from scripts.gaming_audio_detector import _design_fir_bandpass
+
+    sr = 16000
+    n = 16000  # 1.0s (10 chunks of 1600 samples)
+    t = np.arange(n, dtype=np.float32) / sr
+    rng = np.random.default_rng(2025)
+    sig = np.clip(
+        1500.0 * np.sin(2 * np.pi * 50.0 * t)
+        + 2500.0 * np.sin(2 * np.pi * 1000.0 * t)
+        + 1500.0 * np.sin(2 * np.pi * 6000.0 * t)
+        + rng.normal(0.0, 400.0, size=n),
+        -32767,
+        32767,
+    ).astype(np.int16)
+
+    wav_path = tmp_path / "multitone_16k.wav"
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(sig.tobytes())
+
+    h = _design_fir_bandpass(low_cut=200, high_cut=3500, sample_rate=sr, num_taps=101)
+    ref_filt = np.convolve(sig.astype(np.float32), h, mode="same")
+    ref_chunks = ref_filt.reshape(10, 1600)
+    ref_rms = np.sqrt(np.mean(ref_chunks ** 2, axis=1))
+    ref_mean = float(np.mean(ref_rms))
+    ref_std = float(np.std(ref_rms))
+
+    with patch("subprocess.run", side_effect=AssertionError("subprocess.run should not be called")):
+        rms, mean, std = extract_audio_rms_curve(str(wav_path), chunk_sec=0.1, vocal_bandpass=True)
+
+    assert len(rms) == 10
+    assert np.allclose(rms, ref_rms, rtol=1e-4, atol=1e-2)
+    assert mean == pytest.approx(ref_mean, rel=1e-4, abs=1e-2)
+    assert std == pytest.approx(ref_std, rel=1e-4, abs=1e-2)
