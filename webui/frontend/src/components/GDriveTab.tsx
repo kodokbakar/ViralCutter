@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Cloud,
   HardDrive,
@@ -8,22 +8,43 @@ import {
   Search,
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
   FileVideo,
   FolderArchive,
   Loader2,
   ArrowRight,
+  XCircle,
 } from 'lucide-react';
 import { gdriveApi } from '../api/client';
 import type {
   GDriveStatusResponse,
   GDriveVideoItem,
+  GDriveImportRequest,
   GDriveImportResponse,
   GDriveExportResponse,
+  GDriveTransferMode,
+  GDriveTransferStatusResponse,
 } from '../api/types';
 
 export interface GDriveTabProps {
   onSelectVideo?: (videoPath: string, projectName?: string) => void;
   defaultProjectName?: string;
+}
+
+const MIN_DISK_MARGIN_BYTES = 512 * 1024 * 1024;
+const TERMINAL_TRANSFER_STATUSES = new Set(['completed', 'failed', 'cancelled']);
+
+function formatBytes(bytes?: number | null): string {
+  if (bytes == null || bytes < 0) return 'unknown size';
+  if (bytes === 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return idx === 0 ? `${val} B` : `${val.toFixed(1)} ${units[idx]}`;
 }
 
 export const GDriveTab: React.FC<GDriveTabProps> = ({
@@ -39,12 +60,18 @@ export const GDriveTab: React.FC<GDriveTabProps> = ({
   const [loadingVideos, setLoadingVideos] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedVideo, setSelectedVideo] = useState<GDriveVideoItem | null>(null);
+  const [selectedRemote, setSelectedRemote] = useState<string>('');
 
   // Import State
+  const [transferMode, setTransferMode] = useState<GDriveTransferMode>('symlink');
   const [importProjectName, setImportProjectName] = useState<string>('');
   const [isImporting, setIsImporting] = useState<boolean>(false);
   const [importResult, setImportResult] = useState<GDriveImportResponse | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
+  const [activeTransfer, setActiveTransfer] = useState<GDriveTransferStatusResponse | null>(null);
+  const [isCancelling, setIsCancelling] = useState<boolean>(false);
+  const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const mountedRef = useRef<boolean>(true);
 
   // Export / Backup State
   const [exportProjectName, setExportProjectName] = useState<string>(defaultProjectName);
@@ -53,43 +80,176 @@ export const GDriveTab: React.FC<GDriveTabProps> = ({
   const [exportResult, setExportResult] = useState<GDriveExportResponse | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
 
+  const stopPolling = useCallback(() => {
+    if (pollIntervalRef.current !== null) {
+      clearInterval(pollIntervalRef.current);
+      pollIntervalRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      stopPolling();
+    };
+  }, [stopPolling]);
+
+  // Determine available transfer modes from status
+  const availableModes = status?.available_modes ?? (status?.mode && status.mode !== 'unconfigured' ? [status.mode] : []);
+  const canSymlink = status?.mode === 'colab_mount' || availableModes.includes('colab_mount');
+  const canRclone = Boolean(status?.rclone_available || availableModes.includes('rclone'));
+  const canOAuth = status?.mode === 'oauth' || availableModes.includes('oauth');
+  const rcloneRemotes = status?.rclone_remotes ?? [];
+
   // Load Status
   const fetchStatus = useCallback(async () => {
     setStatusLoading(true);
     try {
       const res = await gdriveApi.getStatus();
+      if (!mountedRef.current) return;
       setStatus(res);
+
+      const remotes = res.rclone_remotes ?? [];
+      if (remotes.length > 0) {
+        setSelectedRemote((prev) => (prev && remotes.includes(prev) ? prev : remotes[0]));
+      }
+
+      const modes = res.available_modes ?? (res.mode && res.mode !== 'unconfigured' ? [res.mode] : []);
+      if (res.mode === 'colab_mount' || modes.includes('colab_mount')) {
+        setTransferMode((prev) => (prev === 'rclone' && res.rclone_available ? 'rclone' : 'symlink'));
+      } else if (res.rclone_available || modes.includes('rclone')) {
+        setTransferMode('rclone');
+      } else if (res.mode === 'oauth' || modes.includes('oauth')) {
+        setTransferMode('oauth');
+      }
     } catch {
+      if (!mountedRef.current) return;
       setStatus({
         available: false,
         mode: 'unconfigured',
         message: 'Could not connect to Google Drive service',
       });
     } finally {
-      setStatusLoading(false);
+      if (mountedRef.current) {
+        setStatusLoading(false);
+      }
     }
   }, []);
 
   // Load Videos List
-  const fetchVideos = useCallback(async (query = '', forceRefresh = false) => {
-    setLoadingVideos(true);
-    try {
-      const items = await gdriveApi.listVideos({
-        query: query.trim() || undefined,
-        force_refresh: forceRefresh,
-      });
-      setVideos(items);
-    } catch {
-      setVideos([]);
-    } finally {
-      setLoadingVideos(false);
-    }
-  }, []);
+  const fetchVideos = useCallback(
+    async (query = '', forceRefresh = false, modeOverride?: string, remoteOverride?: string) => {
+      setLoadingVideos(true);
+      try {
+        const params: {
+          query?: string;
+          force_refresh?: boolean;
+          mode?: string;
+          remote?: string;
+        } = {
+          query: query.trim() || undefined,
+          force_refresh: forceRefresh,
+        };
+        if (modeOverride) {
+          params.mode = modeOverride;
+        }
+        if (remoteOverride) {
+          params.remote = remoteOverride;
+        }
+        const items = await gdriveApi.listVideos(params);
+        if (mountedRef.current) {
+          setVideos(items);
+        }
+      } catch {
+        if (mountedRef.current) {
+          setVideos([]);
+        }
+      } finally {
+        if (mountedRef.current) {
+          setLoadingVideos(false);
+        }
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     fetchStatus();
     fetchVideos();
   }, [fetchStatus, fetchVideos]);
+
+  // Poll active rclone transfer every 1000ms
+  const startPollingTransfer = useCallback(
+    (transferId: string) => {
+      stopPolling();
+      let stopped = false;
+
+      const pollOnce = async () => {
+        if (stopped || !mountedRef.current) return;
+        try {
+          const tx = await gdriveApi.getTransferStatus(transferId);
+          if (stopped || !mountedRef.current) return;
+          setActiveTransfer(tx);
+
+          if (TERMINAL_TRANSFER_STATUSES.has(tx.status)) {
+            stopped = true;
+            stopPolling();
+            setIsImporting(false);
+            setIsCancelling(false);
+            if (tx.status === 'completed' && tx.video_path) {
+              setImportResult({
+                status: 'imported',
+                video_path: tx.video_path,
+                project_folder: tx.project_folder || '',
+                transfer_id: tx.transfer_id,
+                mode: tx.mode,
+                disk_warning: tx.disk_warning,
+              });
+            } else if (tx.status === 'failed') {
+              setImportError(tx.error || 'rclone transfer failed');
+            } else if (tx.status === 'cancelled') {
+              setImportError('Transfer cancelled');
+            }
+          }
+        } catch (err: unknown) {
+          if (stopped || !mountedRef.current) return;
+          stopped = true;
+          stopPolling();
+          setIsImporting(false);
+          setIsCancelling(false);
+          const msg = err instanceof Error ? err.message : 'Failed to poll transfer status';
+          setImportError(msg);
+        }
+      };
+
+      void pollOnce();
+      pollIntervalRef.current = setInterval(() => {
+        void pollOnce();
+      }, 1000);
+    },
+    [stopPolling]
+  );
+
+  // Handle remote selector change
+  const handleRemoteChange = (newRemote: string) => {
+    setSelectedRemote(newRemote);
+    setSelectedVideo(null);
+    void fetchVideos(searchQuery, false, 'rclone', newRemote);
+  };
+
+  // Handle transfer mode change
+  const handleTransferModeChange = (nextMode: GDriveTransferMode) => {
+    setTransferMode(nextMode);
+    setImportError(null);
+    if (nextMode === 'rclone' && selectedRemote) {
+      void fetchVideos(searchQuery, false, 'rclone', selectedRemote);
+    } else if (nextMode === 'symlink') {
+      void fetchVideos(searchQuery, false, 'colab_mount');
+    } else if (nextMode === 'oauth') {
+      void fetchVideos(searchQuery, false, 'oauth');
+    }
+  };
 
   // Handle Video Selection
   const handleSelectVideo = (item: GDriveVideoItem) => {
@@ -98,6 +258,32 @@ export const GDriveTab: React.FC<GDriveTabProps> = ({
     setImportResult(null);
     if (!importProjectName) {
       setImportProjectName(item.name.replace(/\.[^/.]+$/, ''));
+    }
+    if (item.source_mode === 'rclone' && item.remote) {
+      setSelectedRemote(item.remote);
+      setTransferMode('rclone');
+    }
+  };
+
+  // Cancel active transfer
+  const handleCancelTransfer = async () => {
+    if (!activeTransfer || isCancelling) return;
+    setIsCancelling(true);
+    try {
+      const res = await gdriveApi.cancelTransfer(activeTransfer.transfer_id);
+      if (!mountedRef.current) return;
+      stopPolling();
+      setActiveTransfer((prev) => (prev ? { ...prev, status: res.status } : null));
+      setIsImporting(false);
+      setImportError(res.message || 'Transfer cancelled');
+    } catch (err: unknown) {
+      if (!mountedRef.current) return;
+      const msg = err instanceof Error ? err.message : 'Failed to cancel transfer';
+      setImportError(msg);
+    } finally {
+      if (mountedRef.current) {
+        setIsCancelling(false);
+      }
     }
   };
 
@@ -109,18 +295,55 @@ export const GDriveTab: React.FC<GDriveTabProps> = ({
     setIsImporting(true);
     setImportError(null);
     setImportResult(null);
+    setActiveTransfer(null);
 
     try {
-      const res = await gdriveApi.importVideo({
+      const payload: GDriveImportRequest = {
         file_id: selectedVideo.id,
         file_path: selectedVideo.path || undefined,
         project_name: importProjectName.trim() || undefined,
-      });
+      };
+
+      const isRcloneRequest = transferMode === 'rclone' || selectedVideo.source_mode === 'rclone';
+      if (isRcloneRequest) {
+        payload.transfer_mode = 'rclone';
+        payload.remote = selectedVideo.remote || selectedRemote || undefined;
+        payload.remote_path = selectedVideo.path || undefined;
+        if (selectedVideo.size != null) {
+          payload.expected_size = selectedVideo.size;
+        }
+      } else if (transferMode === 'oauth' && !selectedVideo.path) {
+        payload.transfer_mode = 'oauth';
+      }
+
+      const res = await gdriveApi.importVideo(payload);
+      if (!mountedRef.current) return;
+
+      if (res.transfer_id && (res.status === 'queued' || res.status === 'running')) {
+        setActiveTransfer({
+          transfer_id: res.transfer_id,
+          status: res.status,
+          mode: res.mode || 'rclone',
+          remote: payload.remote || '',
+          remote_path: payload.remote_path || '',
+          filename: selectedVideo.name,
+          bytes_transferred: 0,
+          total_bytes: res.bytes_total ?? selectedVideo.size ?? null,
+          percent: 0,
+          project_folder: res.project_folder,
+          started_at: new Date().toISOString(),
+          disk_warning: res.disk_warning,
+        });
+        startPollingTransfer(res.transfer_id);
+        return;
+      }
+
       setImportResult(res);
+      setIsImporting(false);
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       const msg = err instanceof Error ? err.message : 'Import failed';
       setImportError(msg);
-    } finally {
       setIsImporting(false);
     }
   };
@@ -151,6 +374,37 @@ export const GDriveTab: React.FC<GDriveTabProps> = ({
     }
   };
 
+  // Pre-flight client-side disk warning for rclone
+  let diskBanner: { level: 'amber' | 'red'; message: string } | null = null;
+  if (activeTransfer?.disk_warning) {
+    diskBanner = { level: 'amber', message: activeTransfer.disk_warning };
+  } else if (importResult?.disk_warning) {
+    diskBanner = { level: 'amber', message: importResult.disk_warning };
+  } else if (
+    transferMode === 'rclone' &&
+    status?.disk_free_bytes != null &&
+    selectedVideo?.size != null
+  ) {
+    const free = status.disk_free_bytes;
+    const needed = selectedVideo.size;
+    const margin = Math.max(MIN_DISK_MARGIN_BYTES, Math.floor(needed * 0.05));
+    if (free < needed) {
+      diskBanner = {
+        level: 'red',
+        message: `Insufficient disk space: ${formatBytes(free)} free, need ${formatBytes(needed)}.`,
+      };
+    } else if (free < needed + margin) {
+      diskBanner = {
+        level: 'amber',
+        message: `Low disk space: ${formatBytes(free)} free for ${formatBytes(needed)} download.`,
+      };
+    }
+  }
+
+  const isTransferActive = Boolean(
+    activeTransfer && !TERMINAL_TRANSFER_STATUSES.has(activeTransfer.status)
+  );
+
   return (
     <div className="space-y-6">
       {/* 1. Status Banner */}
@@ -158,7 +412,7 @@ export const GDriveTab: React.FC<GDriveTabProps> = ({
         <div className="flex items-center space-x-3">
           <Cloud className="h-6 w-6 text-red-400" />
           <div>
-            <div className="flex items-center space-x-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-base font-semibold text-white">Google Drive Integration</h2>
               {status?.available ? (
                 <span className="flex items-center space-x-1 px-2 py-0.5 rounded-full text-xs font-medium bg-emerald-950/80 text-emerald-300 border border-emerald-800">
@@ -170,6 +424,28 @@ export const GDriveTab: React.FC<GDriveTabProps> = ({
                   {status?.mode || 'Unconfigured'}
                 </span>
               )}
+              {status?.rclone_available !== undefined && (
+                <span
+                  data-testid="rclone-status-chip"
+                  className={`px-2 py-0.5 rounded-full text-xs font-medium border ${
+                    status.rclone_available
+                      ? 'bg-sky-950/80 text-sky-300 border-sky-800'
+                      : 'bg-zinc-800 text-zinc-400 border-zinc-700'
+                  }`}
+                >
+                  {status.rclone_available
+                    ? `rclone (${rcloneRemotes.length} remote${rcloneRemotes.length === 1 ? '' : 's'})`
+                    : 'rclone unavailable'}
+                </span>
+              )}
+              {status?.disk_free_formatted && (
+                <span
+                  data-testid="gdrive-disk-free"
+                  className="px-2 py-0.5 rounded-full text-xs font-mono bg-zinc-800 text-zinc-300 border border-zinc-700"
+                >
+                  Free: {status.disk_free_formatted}
+                </span>
+              )}
             </div>
             <p className="text-xs text-zinc-400 mt-0.5">{status?.message || 'Checking status...'}</p>
           </div>
@@ -179,7 +455,12 @@ export const GDriveTab: React.FC<GDriveTabProps> = ({
           type="button"
           onClick={() => {
             fetchStatus();
-            fetchVideos(searchQuery, true);
+            fetchVideos(
+              searchQuery,
+              true,
+              transferMode === 'rclone' ? 'rclone' : undefined,
+              transferMode === 'rclone' && selectedRemote ? selectedRemote : undefined
+            );
           }}
           disabled={statusLoading || loadingVideos}
           className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200 transition-colors"
@@ -201,6 +482,31 @@ export const GDriveTab: React.FC<GDriveTabProps> = ({
               <span className="text-xs text-zinc-500 font-mono">{videos.length} videos found</span>
             </div>
 
+            {/* Remote Selector (when rclone remotes exist) */}
+            {rcloneRemotes.length > 0 && (
+              <div className="flex items-center space-x-2">
+                <label
+                  htmlFor="gdrive-rclone-remote"
+                  className="text-xs font-medium text-zinc-300 shrink-0"
+                >
+                  rclone Remote
+                </label>
+                <select
+                  id="gdrive-rclone-remote"
+                  data-testid="rclone-remote-select"
+                  value={selectedRemote}
+                  onChange={(e) => handleRemoteChange(e.target.value)}
+                  className="flex-1 bg-zinc-800 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-red-500"
+                >
+                  {rcloneRemotes.map((rem) => (
+                    <option key={rem} value={rem}>
+                      {rem}:
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             {/* Search Input */}
             <div className="flex space-x-2">
               <div className="relative flex-1">
@@ -209,14 +515,29 @@ export const GDriveTab: React.FC<GDriveTabProps> = ({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && fetchVideos(searchQuery, false)}
+                  onKeyDown={(e) =>
+                    e.key === 'Enter' &&
+                    fetchVideos(
+                      searchQuery,
+                      false,
+                      transferMode === 'rclone' ? 'rclone' : undefined,
+                      transferMode === 'rclone' && selectedRemote ? selectedRemote : undefined
+                    )
+                  }
                   placeholder="Filter videos in Google Drive..."
                   className="w-full bg-zinc-800 border border-zinc-700 rounded-lg pl-9 pr-3 py-2 text-xs text-zinc-200 focus:outline-none focus:border-red-500"
                 />
               </div>
               <button
                 type="button"
-                onClick={() => fetchVideos(searchQuery, false)}
+                onClick={() =>
+                  fetchVideos(
+                    searchQuery,
+                    false,
+                    transferMode === 'rclone' ? 'rclone' : undefined,
+                    transferMode === 'rclone' && selectedRemote ? selectedRemote : undefined
+                  )
+                }
                 disabled={loadingVideos}
                 className="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200"
               >
@@ -286,9 +607,87 @@ export const GDriveTab: React.FC<GDriveTabProps> = ({
               <Download className="h-5 w-5 text-red-400" />
               <div>
                 <h3 className="text-sm font-semibold text-white">Import from Google Drive</h3>
-                <p className="text-xs text-zinc-400">Download video directly to local project</p>
+                <p className="text-xs text-zinc-400">Link or download video directly to local project</p>
               </div>
             </div>
+
+            {/* Transfer Method Selector */}
+            {(canSymlink || canRclone || canOAuth) && (canRclone || (canSymlink && canOAuth)) && (
+              <div className="space-y-1.5">
+                <label htmlFor="gdrive-transfer-mode" className="block text-xs font-medium text-zinc-300">
+                  Transfer Method
+                </label>
+                <select
+                  id="gdrive-transfer-mode"
+                  data-testid="gdrive-transfer-mode-select"
+                  value={transferMode}
+                  onChange={(e) => handleTransferModeChange(e.target.value as GDriveTransferMode)}
+                  disabled={isTransferActive}
+                  className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-red-500"
+                >
+                  {canSymlink && <option value="symlink">Symlink (zero-copy)</option>}
+                  {canRclone && <option value="rclone">Download locally via rclone</option>}
+                  {canOAuth && !canSymlink && <option value="oauth">OAuth API download</option>}
+                  {canOAuth && canSymlink && <option value="oauth">OAuth API download</option>}
+                </select>
+              </div>
+            )}
+
+            {/* Disk Space Warning Banner */}
+            {diskBanner && (
+              <div
+                data-testid="gdrive-disk-warning"
+                className={`flex items-start space-x-2 text-xs p-3 rounded-lg border ${
+                  diskBanner.level === 'red'
+                    ? 'text-red-300 bg-red-950/40 border-red-800/60'
+                    : 'text-amber-300 bg-amber-950/40 border-amber-800/60'
+                }`}
+              >
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>{diskBanner.message}</span>
+              </div>
+            )}
+
+            {/* Active rclone Transfer Progress Bar */}
+            {isTransferActive && activeTransfer && (
+              <div
+                data-testid="gdrive-transfer-progress"
+                className="space-y-2 bg-zinc-950/60 border border-zinc-700 p-3 rounded-lg text-xs"
+              >
+                <div className="flex items-center justify-between text-zinc-200">
+                  <span className="font-medium truncate pr-2">
+                    {activeTransfer.status === 'queued' ? 'Queued...' : `Downloading ${activeTransfer.filename}`}
+                  </span>
+                  <span className="font-mono text-sky-300">{activeTransfer.percent.toFixed(1)}%</span>
+                </div>
+                <div className="w-full h-2 bg-zinc-800 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-sky-500 transition-all duration-300"
+                    style={{ width: `${Math.min(100, Math.max(0, activeTransfer.percent))}%` }}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[11px] text-zinc-400 font-mono">
+                  <span>
+                    {formatBytes(activeTransfer.bytes_transferred)}
+                    {activeTransfer.total_bytes ? ` / ${formatBytes(activeTransfer.total_bytes)}` : ''}
+                  </span>
+                  <span>
+                    {activeTransfer.speed ? activeTransfer.speed : ''}
+                    {activeTransfer.eta ? ` • ETA ${activeTransfer.eta}` : ''}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="cancel-gdrive-transfer-button"
+                  onClick={handleCancelTransfer}
+                  disabled={isCancelling}
+                  className="w-full flex items-center justify-center space-x-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 border border-zinc-600 px-3 py-1.5 text-xs font-medium text-red-300 transition-colors disabled:opacity-50"
+                >
+                  <XCircle className="h-3.5 w-3.5" />
+                  <span>{isCancelling ? 'Cancelling...' : 'Cancel Transfer'}</span>
+                </button>
+              </div>
+            )}
 
             {importError && (
               <div className="flex items-center space-x-2 text-xs text-red-400 bg-red-950/40 border border-red-800/60 p-3 rounded-lg">
@@ -346,13 +745,13 @@ export const GDriveTab: React.FC<GDriveTabProps> = ({
             <button
               type="submit"
               data-testid="import-gdrive-button"
-              disabled={!selectedVideo || isImporting}
+              disabled={!selectedVideo || isImporting || isTransferActive}
               className="w-full flex items-center justify-center space-x-2 rounded-lg bg-red-600 hover:bg-red-500 text-white px-4 py-2 text-xs font-semibold transition-colors disabled:opacity-50"
             >
-              {isImporting ? (
+              {isImporting || isTransferActive ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>Importing Video...</span>
+                  <span>{isTransferActive ? 'Downloading Video...' : 'Importing Video...'}</span>
                 </>
               ) : (
                 <>

@@ -1569,6 +1569,134 @@ describe('Phase 4 Frontend Tabs & Job Workflow Integration', () => {
 
       unmount();
     });
+
+    it('supports rclone remote selector, disk warning, live polling progress, cancel, and completion handoff', async () => {
+      vi.useFakeTimers();
+      try {
+        vi.spyOn(gdriveApi, 'getStatus').mockResolvedValue({
+          available: true,
+          mode: 'rclone',
+          message: 'rclone available with 2 configured remote(s)',
+          rclone_available: true,
+          rclone_remotes: ['gdrive', 'backup'],
+          available_modes: ['rclone'],
+          disk_free_bytes: 200 * 1024 * 1024,
+          disk_free_formatted: '200.0 MB',
+          disk_total_bytes: 10 * 1024 * 1024 * 1024,
+        });
+        const listMock = vi.spyOn(gdriveApi, 'listVideos').mockResolvedValue([
+          {
+            id: 'gdrive:clips/big.mp4',
+            name: 'big.mp4',
+            size: 100 * 1024 * 1024,
+            size_formatted: '100.0 MB',
+            path: 'clips/big.mp4',
+            remote: 'gdrive',
+            source_mode: 'rclone',
+          },
+        ]);
+        vi.spyOn(gdriveApi, 'importVideo').mockResolvedValue({
+          status: 'queued',
+          video_path: '/virals/big/big.mp4',
+          project_folder: '/virals/big',
+          transfer_id: 'tx_1',
+          mode: 'rclone',
+          bytes_total: 100 * 1024 * 1024,
+          disk_warning: 'Low disk space: 200.0 MB free for 100.0 MB download',
+        });
+        const statusMock = vi
+          .spyOn(gdriveApi, 'getTransferStatus')
+          .mockResolvedValueOnce({
+            transfer_id: 'tx_1',
+            status: 'running',
+            mode: 'rclone',
+            remote: 'gdrive',
+            remote_path: 'clips/big.mp4',
+            filename: 'big.mp4',
+            bytes_transferred: 50 * 1024 * 1024,
+            total_bytes: 100 * 1024 * 1024,
+            percent: 50,
+            speed: '10 MiB/s',
+            eta: '5s',
+            started_at: '2026-01-01T00:00:00Z',
+          })
+          .mockResolvedValueOnce({
+            transfer_id: 'tx_1',
+            status: 'completed',
+            mode: 'rclone',
+            remote: 'gdrive',
+            remote_path: 'clips/big.mp4',
+            filename: 'big.mp4',
+            bytes_transferred: 100 * 1024 * 1024,
+            total_bytes: 100 * 1024 * 1024,
+            percent: 100,
+            video_path: '/virals/big/big.mp4',
+            project_folder: '/virals/big',
+            started_at: '2026-01-01T00:00:00Z',
+          });
+        const cancelMock = vi.spyOn(gdriveApi, 'cancelTransfer').mockResolvedValue({
+          transfer_id: 'tx_1',
+          status: 'cancelled',
+          message: 'Transfer cancelled',
+        });
+
+        const onSelectVideoMock = vi.fn();
+        const { container, unmount } = renderComponent(
+          <GDriveTab onSelectVideo={onSelectVideoMock} />
+        );
+
+        await act(async () => {
+          await Promise.resolve();
+        });
+
+        expect(container.querySelector('[data-testid="rclone-status-chip"]')?.textContent).toContain('rclone');
+        expect(container.querySelector('[data-testid="gdrive-disk-free"]')?.textContent).toContain('200.0 MB');
+
+        // Change remote selector triggers re-fetch with mode=rclone & remote=backup
+        const remoteSelect = container.querySelector('[data-testid="rclone-remote-select"]') as HTMLSelectElement;
+        expect(remoteSelect).toBeTruthy();
+        await act(async () => {
+          remoteSelect.value = 'backup';
+          remoteSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        expect(listMock).toHaveBeenCalledWith(expect.objectContaining({ mode: 'rclone', remote: 'backup' }));
+
+        // Select video and start async import
+        const selectBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Select');
+        act(() => {
+          selectBtn?.click();
+        });
+        expect(container.querySelector('[data-testid="gdrive-disk-warning"]')).toBeTruthy();
+
+        const importBtn = container.querySelector('[data-testid="import-gdrive-button"]') as HTMLButtonElement;
+        await act(async () => {
+          importBtn.click();
+        });
+
+        expect(container.querySelector('[data-testid="gdrive-transfer-progress"]')).toBeTruthy();
+        expect(container.querySelector('[data-testid="cancel-gdrive-transfer-button"]')).toBeTruthy();
+        expect(statusMock).toHaveBeenCalledWith('tx_1');
+
+        // Advance timer to complete transfer and verify handoff button
+        await act(async () => {
+          vi.advanceTimersByTime(1000);
+          await Promise.resolve();
+        });
+        const handoffBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+          b.textContent?.includes('Use in Generator Tab')
+        );
+        expect(handoffBtn).toBeTruthy();
+        act(() => {
+          handoffBtn?.click();
+        });
+        expect(onSelectVideoMock).toHaveBeenCalledWith('/virals/big/big.mp4', '/virals/big');
+        expect(cancelMock).not.toHaveBeenCalled();
+
+        unmount();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   // -------------------------------------------------------------
