@@ -17,8 +17,9 @@ _HW_ENCODER_ERROR_KEYWORDS = (
 )
 
 _AUDIO_ERROR_KEYWORDS = (
-    "audio", "cannot copy", "codec not currently supported in container",
+    "cannot copy", "codec not currently supported in container",
     "could not write header", "tag mp4a", "tag not found",
+    "could not find tag for codec", "audio codec",
 )
 
 def _decode_stderr(stderr) -> str:
@@ -31,7 +32,7 @@ def _decode_stderr(stderr) -> str:
 
 def _is_nvenc_error(stderr) -> bool:
     """Returns True if stderr mentions a hardware encoder/CUDA/device failure."""
-    text = _decode_stderr(stderr).lower()
+    text = _decode_stderr(stderr).lower().replace("no space left on device", "")
     return any(kw in text for kw in _HW_ENCODER_ERROR_KEYWORDS)
 
 def _is_audio_error(stderr) -> bool:
@@ -380,6 +381,8 @@ def _run_ffmpeg_with_fallbacks(
             subprocess.run(cmd_cpu_decode, **run_kwargs)
             return codec, preset, extra_args
         except subprocess.CalledProcessError as exc:
+            if codec == "libx264" and tried_aac:
+                raise
             err = _decode_stderr(exc.stderr)
             saw_nvenc_error |= _is_nvenc_error(err)
 
@@ -428,6 +431,7 @@ def render_gaming_split_clip(
         def _build_cmd(hw_args, c, p, extra, a_codec):
             return [
                 "ffmpeg", "-y",
+                "-hide_banner", "-loglevel", "error",
                 *hw_args,
                 "-i", input_path,
                 "-filter_complex", filter_str,
@@ -506,6 +510,7 @@ def render_manual_crop_clip(
     def _build_cmd(hw_args, c, p, extra, a_codec):
         return [
             "ffmpeg", "-y",
+            "-hide_banner", "-loglevel", "error",
             *hw_args,
             "-i", input_path,
             "-vf", vf,

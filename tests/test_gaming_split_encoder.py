@@ -676,6 +676,8 @@ def test_decode_stderr(raw, expected):
         ("subtitle filter error", False),
         ("FFmpeg failed", False),
         ("Cannot copy audio stream", False),
+        ("No space left on device", False),
+        ("NVENC failed: No space left on device", True),
         ("NVENC init failed", True),
         (b"OpenEncodeSessionEx failed", True),
         ("Cannot load libcuda.so.1", True),
@@ -698,11 +700,15 @@ def test_is_nvenc_error(stderr, expected):
         ("", False),
         ("NVENC init failed", False),
         ("subtitle filter error", False),
+        ("Unable to open /tmp/audio_clip/sub.ass", False),
+        ("Stream #0:1: Audio: aac", False),
         ("Cannot copy audio", True),
         (b"Codec not currently supported in container", True),
         ("Could not write header for output file", True),
         ("tag mp4a incompatible", True),
         ("tag not found", True),
+        ("Could not find tag for codec pcm_alaw", True),
+        ("Unknown audio codec", True),
     ],
 )
 def test_is_audio_error(stderr, expected):
@@ -820,3 +826,76 @@ def test_render_gaming_split_clip_audio_error_then_nvenc_error_demotes(tmp_path)
         assert "-hwaccel" not in commands_executed[3]
         assert commands_executed[3][commands_executed[3].index("-c:v") + 1] == "libx264"
         assert commands_executed[3][commands_executed[3].index("-c:a") + 1] == "aac"
+
+
+def test_render_gaming_split_clip_suppresses_ffmpeg_banner_and_info(tmp_path):
+    in_video = tmp_path / "in.mp4"
+    in_video.write_text("fake video")
+    out_video = tmp_path / "out.mp4"
+
+    commands_executed = []
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        commands_executed.append(list(cmd))
+        return MagicMock(returncode=0)
+
+    with patch("scripts.gaming_split._CACHED_HWACCEL", ("-hwaccel", "cuda")), \
+         patch("scripts.gaming_split._CACHED_ENCODER", ("h264_nvenc", "p4", ["-rc", "vbr", "-cq", "23", "-b:v", "0"])), \
+         patch("scripts.gaming_split.probe_video_dimensions", return_value=(1920, 1080)), \
+         patch("subprocess.run", side_effect=fake_subprocess_run):
+
+        gaming_split.render_gaming_split_clip(str(in_video), str(out_video))
+
+    assert len(commands_executed) == 1
+    cmd = commands_executed[0]
+    assert cmd[:5] == ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    assert cmd.index("-loglevel") < cmd.index("-i")
+
+
+def test_render_manual_crop_clip_suppresses_ffmpeg_banner_and_info(tmp_path):
+    in_video = tmp_path / "in.mp4"
+    in_video.write_text("fake video")
+    out_video = tmp_path / "out.mp4"
+
+    commands_executed = []
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        commands_executed.append(list(cmd))
+        return MagicMock(returncode=0)
+
+    with patch("scripts.gaming_split._CACHED_HWACCEL", ("-hwaccel", "cuda")), \
+         patch("scripts.gaming_split._CACHED_ENCODER", ("h264_nvenc", "p4", ["-rc", "vbr", "-cq", "23", "-b:v", "0"])), \
+         patch("scripts.gaming_split.probe_video_dimensions", return_value=(1920, 1080)), \
+         patch("subprocess.run", side_effect=fake_subprocess_run):
+
+        gaming_split.render_manual_crop_clip(str(in_video), str(out_video))
+
+    assert len(commands_executed) == 1
+    cmd = commands_executed[0]
+    assert cmd[:5] == ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    assert cmd.index("-loglevel") < cmd.index("-i")
+
+
+def test_run_ffmpeg_with_fallbacks_libx264_hwaccel_audio_error_no_duplicate_aac(tmp_path):
+    in_video = tmp_path / "in.mp4"
+    in_video.write_text("fake video")
+    out_video = tmp_path / "out.mp4"
+
+    commands_executed = []
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        commands_executed.append(list(cmd))
+        raise subprocess.CalledProcessError(1, cmd, stderr="Cannot copy stream")
+
+    with patch("scripts.gaming_split._CACHED_HWACCEL", ("-hwaccel", "cuda")), \
+         patch("scripts.gaming_split._CACHED_ENCODER", ("libx264", "ultrafast", ["-crf", "18"])), \
+         patch("scripts.gaming_split.probe_video_dimensions", return_value=(1920, 1080)), \
+         patch("subprocess.run", side_effect=fake_subprocess_run):
+
+        with pytest.raises(subprocess.CalledProcessError):
+            gaming_split.render_manual_crop_clip(str(in_video), str(out_video))
+
+    assert len(commands_executed) == 3
+    assert "-hwaccel" in commands_executed[0]
+    assert commands_executed[0][commands_executed[0].index("-c:a") + 1] == "copy"
+    assert "-hwaccel" in commands_executed[1]
+    assert commands_executed[1][commands_executed[1].index("-c:a") + 1] == "aac"
+    assert "-hwaccel" not in commands_executed[2]
+    assert commands_executed[2][commands_executed[2].index("-c:a") + 1] == "aac"
