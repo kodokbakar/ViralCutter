@@ -12,7 +12,9 @@ def test_get_best_encoder_nvenc_success():
 
         codec, preset, extra_args = gaming_split.get_best_encoder()
         assert codec == "h264_nvenc"
-        assert "-b:v" in extra_args
+        assert preset == "p4"
+        assert extra_args == ["-rc", "vbr", "-cq", "23", "-b:v", "0"]
+        assert "5M" not in extra_args
 
 def test_get_best_encoder_fallback_on_probe_failure():
     with patch("scripts.gaming_split._CACHED_ENCODER", None), \
@@ -174,7 +176,7 @@ def test_render_gaming_split_clip_uses_best_encoder(tmp_path):
         commands_executed.append(list(cmd))
         return MagicMock(returncode=0)
 
-    with patch("scripts.gaming_split._CACHED_ENCODER", ("h264_nvenc", "p1", ["-b:v", "5M"])), \
+    with patch("scripts.gaming_split._CACHED_ENCODER", ("h264_nvenc", "p4", ["-rc", "vbr", "-cq", "23", "-b:v", "0"])), \
          patch("scripts.gaming_split.probe_video_dimensions", return_value=(1920, 1080)), \
          patch("subprocess.run", side_effect=fake_subprocess_run):
 
@@ -185,9 +187,13 @@ def test_render_gaming_split_clip_uses_best_encoder(tmp_path):
         assert "-c:v" in cmd
         assert cmd[cmd.index("-c:v") + 1] == "h264_nvenc"
         assert "-preset" in cmd
-        assert cmd[cmd.index("-preset") + 1] == "p1"
+        assert cmd[cmd.index("-preset") + 1] == "p4"
+        assert "-rc" in cmd
+        assert cmd[cmd.index("-rc") + 1] == "vbr"
+        assert "-cq" in cmd
+        assert cmd[cmd.index("-cq") + 1] == "23"
         assert "-b:v" in cmd
-        assert cmd[cmd.index("-b:v") + 1] == "5M"
+        assert cmd[cmd.index("-b:v") + 1] == "0"
 
 def test_render_gaming_split_clip_recovers_from_hardware_encoder_failure(tmp_path):
     in_video = tmp_path / "in.mp4"
@@ -501,7 +507,7 @@ def test_render_gaming_split_clip_hwaccel_and_nvenc_both_fail_falls_back_libx264
     def fake_subprocess_run(cmd, *args, **kwargs):
         commands_executed.append(list(cmd))
         if "-hwaccel" in cmd or "h264_nvenc" in cmd:
-            raise subprocess.CalledProcessError(1, cmd, stderr="GPU failed")
+            raise subprocess.CalledProcessError(1, cmd, stderr="NVENC failed")
         return MagicMock(returncode=0)
 
     with patch("scripts.gaming_split._CACHED_HWACCEL", ("-hwaccel", "cuda")), \
@@ -621,7 +627,7 @@ def test_render_gaming_split_clip_single_pass_subs_with_hwaccel(tmp_path):
         assert commands_fallback[1][commands_fallback[1].index("-c:v") + 1] == "h264_nvenc"
         assert "[v_out]" in commands_fallback[1]
 
-    # Subtitle filter failure path: filt_sub downgrades encoder to libx264; filt_no_sub still uses hwaccel & sees libx264
+    # Subtitle filter failure path: non-NVENC error does NOT downgrade cached encoder; filt_no_sub still uses hwaccel & h264_nvenc
     commands_sub_fail = []
     def fake_sub_fail(cmd, *args, **kwargs):
         commands_sub_fail.append(list(cmd))
@@ -630,7 +636,7 @@ def test_render_gaming_split_clip_single_pass_subs_with_hwaccel(tmp_path):
         return MagicMock(returncode=0)
 
     with patch("scripts.gaming_split._CACHED_HWACCEL", ("-hwaccel", "cuda")), \
-         patch("scripts.gaming_split._CACHED_ENCODER", ("h264_nvenc", "p1", ["-b:v", "5M"])), \
+         patch("scripts.gaming_split._CACHED_ENCODER", ("h264_nvenc", "p4", ["-rc", "vbr", "-cq", "23", "-b:v", "0"])), \
          patch("scripts.gaming_split.probe_video_dimensions", return_value=(1920, 1080)), \
          patch("subprocess.run", side_effect=fake_sub_fail):
 
@@ -643,5 +649,174 @@ def test_render_gaming_split_clip_single_pass_subs_with_hwaccel(tmp_path):
         assert res.subtitles_burned is False
         last_cmd = commands_sub_fail[-1]
         assert last_cmd.index("-hwaccel") + 1 == last_cmd.index("cuda") < last_cmd.index("-i")
-        assert last_cmd[last_cmd.index("-c:v") + 1] == "libx264"
+        assert last_cmd[last_cmd.index("-c:v") + 1] == "h264_nvenc"
+        assert gaming_split._CACHED_ENCODER[0] == "h264_nvenc"
         assert "[stacked_v]" in last_cmd
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        (None, ""),
+        ("", ""),
+        ("NVENC failed", "NVENC failed"),
+        (b"OpenEncodeSessionEx failed", "OpenEncodeSessionEx failed"),
+        (b"bad byte \xff here", "bad byte \ufffd here"),
+    ],
+)
+def test_decode_stderr(raw, expected):
+    assert gaming_split._decode_stderr(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "stderr,expected",
+    [
+        (None, False),
+        ("", False),
+        ("subtitle filter error", False),
+        ("FFmpeg failed", False),
+        ("Cannot copy audio stream", False),
+        ("NVENC init failed", True),
+        (b"OpenEncodeSessionEx failed", True),
+        ("Cannot load libcuda.so.1", True),
+        ("maximum number of simultaneous nvenc sessions", True),
+        ("device out of memory", True),
+        ("Error while opening encoder for output stream", True),
+        ("Failed to initialize encoder", True),
+        ("h264_amf error", True),
+        ("h264_qsv init failed", True),
+    ],
+)
+def test_is_nvenc_error(stderr, expected):
+    assert gaming_split._is_nvenc_error(stderr) is expected
+
+
+@pytest.mark.parametrize(
+    "stderr,expected",
+    [
+        (None, False),
+        ("", False),
+        ("NVENC init failed", False),
+        ("subtitle filter error", False),
+        ("Cannot copy audio", True),
+        (b"Codec not currently supported in container", True),
+        ("Could not write header for output file", True),
+        ("tag mp4a incompatible", True),
+        ("tag not found", True),
+    ],
+)
+def test_is_audio_error(stderr, expected):
+    assert gaming_split._is_audio_error(stderr) is expected
+
+
+def test_render_gaming_split_clip_audio_copy_error_retries_aac_keeps_nvenc(tmp_path):
+    in_video = tmp_path / "in.mp4"
+    in_video.write_text("fake video")
+    out_video = tmp_path / "out.mp4"
+
+    commands_executed = []
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        commands_executed.append(list(cmd))
+        if cmd[cmd.index("-c:a") + 1] == "copy":
+            raise subprocess.CalledProcessError(1, cmd, stderr="Could not write header: audio tag not found")
+        return MagicMock(returncode=0)
+
+    cached = ("h264_nvenc", "p4", ["-rc", "vbr", "-cq", "23", "-b:v", "0"])
+    with patch("scripts.gaming_split._CACHED_HWACCEL", ("-hwaccel", "cuda")), \
+         patch("scripts.gaming_split._CACHED_ENCODER", cached), \
+         patch("scripts.gaming_split.probe_video_dimensions", return_value=(1920, 1080)), \
+         patch("subprocess.run", side_effect=fake_subprocess_run):
+
+        res = gaming_split.render_gaming_split_clip(str(in_video), str(out_video))
+        assert res == str(out_video)
+        assert len(commands_executed) == 2
+        assert "-hwaccel" in commands_executed[0]
+        assert commands_executed[0][commands_executed[0].index("-c:v") + 1] == "h264_nvenc"
+        assert commands_executed[0][commands_executed[0].index("-c:a") + 1] == "copy"
+        assert "-hwaccel" in commands_executed[1]
+        assert commands_executed[1][commands_executed[1].index("-c:v") + 1] == "h264_nvenc"
+        assert commands_executed[1][commands_executed[1].index("-c:a") + 1] == "aac"
+        assert gaming_split._CACHED_ENCODER == cached
+
+
+def test_render_manual_crop_clip_non_nvenc_error_preserves_cached_encoder(tmp_path):
+    in_video = tmp_path / "in.mp4"
+    in_video.write_text("fake video")
+    out_video = tmp_path / "out.mp4"
+
+    cached = ("h264_nvenc", "p4", ["-rc", "vbr", "-cq", "23", "-b:v", "0"])
+    with patch("scripts.gaming_split._CACHED_HWACCEL", ("-hwaccel", "cuda")), \
+         patch("scripts.gaming_split._CACHED_ENCODER", cached), \
+         patch("scripts.gaming_split.probe_video_dimensions", return_value=(1920, 1080)), \
+         patch("subprocess.run", side_effect=lambda cmd, *a, **kw: (_ for _ in ()).throw(subprocess.CalledProcessError(1, cmd, stderr="corrupt input moov atom"))):
+
+        with pytest.raises(subprocess.CalledProcessError):
+            gaming_split.render_manual_crop_clip(str(in_video), str(out_video))
+
+        assert gaming_split._CACHED_ENCODER == cached
+
+
+def test_render_gaming_split_clip_bytes_stderr_nvenc_demotes(tmp_path):
+    in_video = tmp_path / "in.mp4"
+    in_video.write_text("fake video")
+    out_video = tmp_path / "out.mp4"
+
+    commands_executed = []
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        commands_executed.append(list(cmd))
+        if cmd[cmd.index("-c:v") + 1] == "h264_nvenc":
+            raise subprocess.CalledProcessError(1, cmd, stderr=b"OpenEncodeSessionEx failed")
+        return MagicMock(returncode=0)
+
+    with patch("scripts.gaming_split._CACHED_HWACCEL", ()), \
+         patch("scripts.gaming_split._CACHED_ENCODER", ("h264_nvenc", "p4", ["-rc", "vbr", "-cq", "23", "-b:v", "0"])), \
+         patch("scripts.gaming_split.probe_video_dimensions", return_value=(1920, 1080)), \
+         patch("subprocess.run", side_effect=fake_subprocess_run):
+
+        res = gaming_split.render_gaming_split_clip(str(in_video), str(out_video))
+        assert res == str(out_video)
+        assert gaming_split._CACHED_ENCODER == ("libx264", "ultrafast", ["-crf", "18"])
+        assert commands_executed[-1][commands_executed[-1].index("-c:v") + 1] == "libx264"
+
+
+def test_render_gaming_split_clip_audio_error_then_nvenc_error_demotes(tmp_path):
+    in_video = tmp_path / "in.mp4"
+    in_video.write_text("fake video")
+    out_video = tmp_path / "out.mp4"
+
+    commands_executed = []
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        commands_executed.append(list(cmd))
+        codec = cmd[cmd.index("-c:v") + 1]
+        a_codec = cmd[cmd.index("-c:a") + 1]
+        if codec == "h264_nvenc" and a_codec == "copy":
+            raise subprocess.CalledProcessError(1, cmd, stderr="Cannot copy audio")
+        if codec == "h264_nvenc" and a_codec == "aac":
+            raise subprocess.CalledProcessError(1, cmd, stderr="NVENC init failed")
+        return MagicMock(returncode=0)
+
+    with patch("scripts.gaming_split._CACHED_HWACCEL", ("-hwaccel", "cuda")), \
+         patch("scripts.gaming_split._CACHED_ENCODER", ("h264_nvenc", "p4", ["-rc", "vbr", "-cq", "23", "-b:v", "0"])), \
+         patch("scripts.gaming_split.probe_video_dimensions", return_value=(1920, 1080)), \
+         patch("subprocess.run", side_effect=fake_subprocess_run):
+
+        res = gaming_split.render_gaming_split_clip(str(in_video), str(out_video))
+        assert res == str(out_video)
+        assert gaming_split._CACHED_ENCODER[0] == "libx264"
+        assert len(commands_executed) == 4
+        # Call 1: cuda + nvenc + copy (audio error)
+        assert "-hwaccel" in commands_executed[0]
+        assert commands_executed[0][commands_executed[0].index("-c:v") + 1] == "h264_nvenc"
+        assert commands_executed[0][commands_executed[0].index("-c:a") + 1] == "copy"
+        # Call 2: cuda + nvenc + aac (NVENC error)
+        assert "-hwaccel" in commands_executed[1]
+        assert commands_executed[1][commands_executed[1].index("-c:v") + 1] == "h264_nvenc"
+        assert commands_executed[1][commands_executed[1].index("-c:a") + 1] == "aac"
+        # Call 3: cpu + nvenc + aac (no duplicate copy!)
+        assert "-hwaccel" not in commands_executed[2]
+        assert commands_executed[2][commands_executed[2].index("-c:v") + 1] == "h264_nvenc"
+        assert commands_executed[2][commands_executed[2].index("-c:a") + 1] == "aac"
+        # Call 4: cpu + libx264 + aac (no duplicate copy!)
+        assert "-hwaccel" not in commands_executed[3]
+        assert commands_executed[3][commands_executed[3].index("-c:v") + 1] == "libx264"
+        assert commands_executed[3][commands_executed[3].index("-c:a") + 1] == "aac"
