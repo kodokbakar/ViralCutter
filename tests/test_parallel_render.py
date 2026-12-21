@@ -401,3 +401,27 @@ def test_gaming_split_parallel_pool_workers_calculation():
     cut_files_many = [f"output{i:03d}.mp4" for i in range(10)]
     pool_workers_many = min(render_workers, len(cut_files_many)) if cut_files_many else 1
     assert pool_workers_many == 3
+
+
+@pytest.mark.parametrize("hw_codec", ["h264_nvenc", "h264_amf", "h264_qsv"])
+@pytest.mark.parametrize("cpu_count", [None, 0, 1, 2, 4, 8])
+@pytest.mark.parametrize("default_cap", [0, 1, 3, 5])
+def test_get_max_render_workers_hw_encoder(monkeypatch, hw_codec, cpu_count, default_cap):
+    monkeypatch.delenv("VIRALCUTTER_MAX_RENDER_WORKERS", raising=False)
+    expected = max(1, min(default_cap, 2))
+    with patch("scripts.gaming_split.get_best_encoder", return_value=(hw_codec, "p4", [])), \
+         patch("os.cpu_count", return_value=cpu_count):
+        assert gs_get_max_workers(default_cap=default_cap) == expected
+        assert bs_get_max_workers(default_cap=default_cap) == expected
+
+
+def test_get_max_render_workers_env_override_skips_encoder_probe(monkeypatch):
+    monkeypatch.setenv("VIRALCUTTER_MAX_RENDER_WORKERS", "4")
+    with patch("scripts.gaming_split.get_best_encoder", side_effect=AssertionError("should not probe encoder")):
+        assert gs_get_max_workers() == 4
+        assert bs_get_max_workers() == 4
+
+    monkeypatch.setenv("VIRALCUTTER_MAX_RENDER_WORKERS", "0")
+    with patch("scripts.gaming_split.get_best_encoder", side_effect=AssertionError("should not probe encoder")):
+        assert gs_get_max_workers() == 1
+        assert bs_get_max_workers() == 1
