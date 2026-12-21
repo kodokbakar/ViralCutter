@@ -5,6 +5,42 @@ import subprocess
 from typing import Tuple, Optional, List
 
 _CACHED_ENCODER = ("libx264", "ultrafast", ["-crf", "18"]) if "pytest" in sys.modules else None
+_CACHED_HWACCEL: Optional[Tuple[str, ...]] = () if "pytest" in sys.modules else None
+
+def get_best_hwaccel() -> List[str]:
+    """
+    Detects whether CUDA/NVDEC hardware decoding is runtime-usable via FFmpeg.
+    Returns a fresh list copy: ["-hwaccel", "cuda"] if available, else [].
+    """
+    global _CACHED_HWACCEL
+    if _CACHED_HWACCEL is not None:
+        return list(_CACHED_HWACCEL)
+
+    try:
+        res = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-hwaccels"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if "cuda" in (res.stdout or "").split():
+            subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-v", "error",
+                    "-init_hw_device", "cuda",
+                    "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.1",
+                    "-frames:v", "1", "-f", "null", "-",
+                ],
+                capture_output=True,
+                check=True,
+                timeout=10,
+            )
+            _CACHED_HWACCEL = ("-hwaccel", "cuda")
+            return list(_CACHED_HWACCEL)
+    except Exception:
+        pass
+    _CACHED_HWACCEL = ()
+    return []
 
 def get_best_encoder() -> Tuple[str, str, List[str]]:
     """
@@ -255,6 +291,53 @@ def is_vertical_video(video_path: str) -> bool:
     except Exception:
         return False
 
+def _run_ffmpeg_with_fallbacks(
+    build_cmd_fn,
+    hwaccel_args: List[str],
+    codec: str,
+    preset: str,
+    extra_args: List[str],
+) -> Tuple[str, str, List[str]]:
+    """
+    Runs FFmpeg with ordered per-clip fallbacks:
+    1. hwaccel_args + codec + audio copy
+    2. (if hwaccel_args non-empty) CPU decode + same codec + audio copy
+       (does not mutate _CACHED_ENCODER or _CACHED_HWACCEL)
+    3. (if codec != "libx264") CPU decode + libx264 + audio copy
+       (downgrades _CACHED_ENCODER to libx264)
+    4. CPU decode + current codec + audio aac (raises on failure)
+    """
+    global _CACHED_ENCODER
+
+    cmd = build_cmd_fn(hwaccel_args, codec, preset, extra_args, "copy")
+    try:
+        subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+        return codec, preset, extra_args
+    except subprocess.CalledProcessError:
+        pass
+
+    if hwaccel_args:
+        cmd_cpu_decode = build_cmd_fn([], codec, preset, extra_args, "copy")
+        try:
+            subprocess.run(cmd_cpu_decode, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+            return codec, preset, extra_args
+        except subprocess.CalledProcessError:
+            pass
+
+    if codec != "libx264":
+        _CACHED_ENCODER = ("libx264", "ultrafast", ["-crf", "18"])
+        codec, preset, extra_args = _CACHED_ENCODER
+        cmd_cpu = build_cmd_fn([], codec, preset, extra_args, "copy")
+        try:
+            subprocess.run(cmd_cpu, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+            return codec, preset, extra_args
+        except subprocess.CalledProcessError:
+            pass
+
+    cmd_aac = build_cmd_fn([], codec, preset, extra_args, "aac")
+    subprocess.run(cmd_aac, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    return codec, preset, extra_args
+
 def render_gaming_split_clip(
     input_path: str,
     output_path: str,
@@ -275,13 +358,15 @@ def render_gaming_split_clip(
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     src_w, src_h = probe_video_dimensions(input_path)
 
-    codec, preset, extra_args = get_best_encoder()
+    hwaccel_args = get_best_hwaccel()
 
     def _execute_ffmpeg(filter_str: str, map_pad: str):
-        nonlocal codec, preset, extra_args
-        def _build_cmd(c, p, extra, a_codec):
+        codec, preset, extra_args = get_best_encoder()
+
+        def _build_cmd(hw_args, c, p, extra, a_codec):
             return [
                 "ffmpeg", "-y",
+                *hw_args,
                 "-i", input_path,
                 "-filter_complex", filter_str,
                 "-map", map_pad,
@@ -294,22 +379,7 @@ def render_gaming_split_clip(
                 output_path
             ]
 
-        cmd = _build_cmd(codec, preset, extra_args, "copy")
-        try:
-            subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-        except subprocess.CalledProcessError:
-            global _CACHED_ENCODER
-            if codec != "libx264":
-                _CACHED_ENCODER = ("libx264", "ultrafast", ["-crf", "18"])
-                codec, preset, extra_args = _CACHED_ENCODER
-                try:
-                    cmd_cpu = _build_cmd(codec, preset, extra_args, "copy")
-                    subprocess.run(cmd_cpu, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-                    return
-                except subprocess.CalledProcessError:
-                    pass
-            cmd_aac = _build_cmd(codec, preset, extra_args, "aac")
-            subprocess.run(cmd_aac, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+        _run_ffmpeg_with_fallbacks(_build_cmd, hwaccel_args, codec, preset, extra_args)
 
     if subtitle_ass_path and os.path.exists(subtitle_ass_path):
         try:
@@ -368,11 +438,13 @@ def render_manual_crop_clip(
     src_w, src_h = probe_video_dimensions(input_path)
     vf = build_manual_crop_filter(crop_box, src_w, src_h)
 
+    hwaccel_args = get_best_hwaccel()
     codec, preset, extra_args = get_best_encoder()
 
-    def _build_cmd(c, p, extra, a_codec):
+    def _build_cmd(hw_args, c, p, extra, a_codec):
         return [
             "ffmpeg", "-y",
+            *hw_args,
             "-i", input_path,
             "-vf", vf,
             "-c:v", c,
@@ -383,23 +455,7 @@ def render_manual_crop_clip(
             output_path
         ]
 
-    cmd = _build_cmd(codec, preset, extra_args, "copy")
-    try:
-        subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-    except subprocess.CalledProcessError:
-        global _CACHED_ENCODER
-        if codec != "libx264":
-            _CACHED_ENCODER = ("libx264", "ultrafast", ["-crf", "18"])
-            codec, preset, extra_args = _CACHED_ENCODER
-            try:
-                cmd_cpu = _build_cmd(codec, preset, extra_args, "copy")
-                subprocess.run(cmd_cpu, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-                return output_path
-            except subprocess.CalledProcessError:
-                pass
-        cmd_aac = _build_cmd(codec, preset, extra_args, "aac")
-        subprocess.run(cmd_aac, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-
+    _run_ffmpeg_with_fallbacks(_build_cmd, hwaccel_args, codec, preset, extra_args)
     return output_path
 
 
