@@ -126,6 +126,54 @@ def _design_fir_bandpass(
     return h.astype(np.float32)
 
 
+def _overlap_add_convolve_same(x: Any, h: Any) -> Any:
+    """
+    Computes 1D linear convolution with mode="same" using pure NumPy chunked
+    rfft/irfft overlap-add (<1 MB FFT scratch RAM for any signal length).
+    """
+    x = np.asarray(x)
+    h = np.asarray(h)
+    n = x.shape[0]
+    k = h.shape[0]
+    if n == 0:
+        return x
+    out_dtype = np.result_type(x, h)
+    if n < k or k <= 0:
+        return np.convolve(x, h, mode="same").astype(out_dtype, copy=False)
+
+    overlap = k - 1
+    start_offset = (k - 1) // 2
+    n_fft = 1 << int(math.ceil(math.log2(max(8192, 4 * k))))
+    step = n_fft - overlap
+    h_fft = np.fft.rfft(h, n=n_fft)
+    out = np.empty(n, dtype=out_dtype)
+    tail = (
+        np.zeros(overlap, dtype=np.result_type(out_dtype, np.float64))
+        if overlap > 0
+        else None
+    )
+
+    for pos in range(0, n, step):
+        seg = x[pos : pos + step]
+        seg_len = seg.shape[0]
+        y = np.fft.irfft(np.fft.rfft(seg, n=n_fft) * h_fft, n=n_fft)
+        if overlap > 0:
+            y[:overlap] += tail
+            tail = y[seg_len : seg_len + overlap].copy()
+
+        o_start = max(0, pos - start_offset)
+        o_end = min(n, pos + seg_len - start_offset)
+        if o_end > o_start:
+            out[o_start:o_end] = y[
+                o_start + start_offset - pos : o_end + start_offset - pos
+            ]
+
+    if start_offset > 0:
+        out[n - start_offset : n] = tail[:start_offset]
+
+    return out
+
+
 def _apply_fir_bandpass(
     audio_arr: Any,
     low_cut: float = 200,
@@ -141,7 +189,7 @@ def _apply_fir_bandpass(
     h = _design_fir_bandpass(low_cut=low_cut, high_cut=high_cut, sample_rate=sample_rate, num_taps=num_taps)
     if h is None:
         return audio_arr
-    return np.convolve(audio_arr, h, mode="same")
+    return _overlap_add_convolve_same(audio_arr, h)
 
 
 def load_rms_cache(
