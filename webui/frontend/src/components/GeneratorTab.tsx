@@ -193,6 +193,7 @@ export const GeneratorTab: React.FC<GeneratorTabProps> = ({
   const [gamingGameplayCrop, setGamingGameplayCrop] = useState<string>('0.25,0.0,0.50,0.622');
   const [gamingLayout, setGamingLayout] = usePersistedState<GamingLayout>('gaming_layout', 'split_30_70');
   const [gamingKillfeedCrop, setGamingKillfeedCrop] = useState<string>('');
+  const [gamingKillfeedOcr, setGamingKillfeedOcr] = useState<boolean>(false);
   const [framingMode, setFramingMode] = useState<'face_tracking' | 'manual_crop'>('face_tracking');
   const [manualCropBox, setManualCropBox] = useState<string>('0.3418,0.0,0.3164,1.0');
   const [sampleFrames, setSampleFrames] = useState<SampleFrameItem[]>([]);
@@ -892,6 +893,7 @@ export const GeneratorTab: React.FC<GeneratorTabProps> = ({
       gaming_gameplay_crop: effectiveOrientation === '9:16_gaming_split' && !isVerticalSource ? gamingGameplayCrop : undefined,
       gaming_layout: effectiveOrientation === '9:16_gaming_split' && !isVerticalSource ? gamingLayout : undefined,
       gaming_killfeed_crop: effectiveOrientation === '9:16_gaming_split' && !isVerticalSource && gamingKillfeedCrop ? gamingKillfeedCrop : undefined,
+      gaming_killfeed_ocr: effectiveOrientation === '9:16_gaming_split' && !isVerticalSource && gamingKillfeedCrop && gamingKillfeedOcr ? true : undefined,
       manual_crop:
         orientation === '9:16' && framingMode === 'manual_crop'
           ? manualCropBox
@@ -1247,6 +1249,8 @@ export const GeneratorTab: React.FC<GeneratorTabProps> = ({
                   onLayoutChange={setGamingLayout}
                   killfeedCrop={gamingKillfeedCrop}
                   onKillfeedChange={setGamingKillfeedCrop}
+                  killfeedOcr={gamingKillfeedOcr}
+                  onKillfeedOcrChange={setGamingKillfeedOcr}
                   onChange={(cam, game) => {
                     setGamingFacecamCrop(cam);
                     setGamingGameplayCrop(game);

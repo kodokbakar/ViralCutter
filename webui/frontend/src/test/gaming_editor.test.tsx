@@ -188,6 +188,45 @@ describe('GamingCropEditor Component', () => {
 
     unmount();
   });
+
+  it('disables OCR Highlight toggle until Killfeed Box is enabled and clears it when disabled', () => {
+    const onKillfeedChange = vi.fn();
+    const onKillfeedOcrChange = vi.fn();
+    const { container, unmount } = renderComponent(
+      <GamingCropEditor
+        facecamCrop="0.68,0.05,0.28,0.15"
+        gameplayCrop="0.25,0.0,0.50,0.62"
+        killfeedCrop=""
+        killfeedOcr={false}
+        onKillfeedChange={onKillfeedChange}
+        onKillfeedOcrChange={onKillfeedOcrChange}
+        onChange={vi.fn()}
+      />
+    );
+
+    const checkboxes = container.querySelectorAll('input[type="checkbox"]') as NodeListOf<HTMLInputElement>;
+    expect(checkboxes.length).toBe(2);
+    const killfeedBox = checkboxes[0];
+    const ocrBox = checkboxes[1];
+    expect(ocrBox.disabled).toBe(true);
+
+    act(() => {
+      killfeedBox.click();
+    });
+    expect(ocrBox.disabled).toBe(false);
+
+    act(() => {
+      ocrBox.click();
+    });
+    expect(onKillfeedOcrChange).toHaveBeenCalledWith(true);
+
+    act(() => {
+      killfeedBox.click();
+    });
+    expect(onKillfeedOcrChange).toHaveBeenCalledWith(false);
+
+    unmount();
+  });
 });
 
 describe('GeneratorTab Gaming Split Integration', () => {
@@ -302,6 +341,49 @@ describe('GeneratorTab Gaming Split Integration', () => {
     expect(payload.orientation).toBe('9:16_gaming_split');
     expect(payload.gaming_layout).toBe('floating_pip');
     expect(payload.gaming_killfeed_crop).toBe('0.7000,0.0500,0.2600,0.1300');
+    expect(payload.gaming_killfeed_ocr).toBeUndefined();
+
+    unmount();
+  });
+
+  it('attaches gaming_killfeed_ocr when OCR Highlight is enabled alongside Killfeed Box', async () => {
+    const runMock = vi.spyOn(jobsApi, 'run').mockResolvedValue({
+      job_id: 'job_gaming_ocr_789',
+      status: 'started',
+    });
+
+    const { container, unmount } = renderComponent(
+      <GeneratorTab defaultVideoPath="/videos/test.mp4" defaultProjectName="TestProj" />
+    );
+
+    const orientationSelect = container.querySelector('#orientation-select') as HTMLSelectElement;
+    act(() => {
+      orientationSelect.value = '9:16_gaming_split';
+      orientationSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    const checkboxes = container.querySelectorAll('input[type="checkbox"]') as NodeListOf<HTMLInputElement>;
+    const killfeedCheckbox = checkboxes[0];
+    const ocrCheckbox = checkboxes[1];
+    expect(killfeedCheckbox).toBeTruthy();
+    expect(ocrCheckbox).toBeTruthy();
+
+    act(() => {
+      killfeedCheckbox.click();
+    });
+    act(() => {
+      ocrCheckbox.click();
+    });
+
+    const form = container.querySelector('form');
+    await act(async () => {
+      form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+
+    expect(runMock).toHaveBeenCalled();
+    const payload = runMock.mock.calls[0][0];
+    expect(payload.gaming_killfeed_crop).toBe('0.7000,0.0500,0.2600,0.1300');
+    expect(payload.gaming_killfeed_ocr).toBe(true);
 
     unmount();
   });

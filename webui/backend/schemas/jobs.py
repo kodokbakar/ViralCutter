@@ -40,6 +40,7 @@ class JobRunRequest(BaseModel):
     gaming_gameplay_crop: Optional[str] = Field(default=None, description="Normalized crop x,y,w,h for gameplay")
     gaming_layout: Optional[str] = Field(default=None, description="Gaming layout preset: split_30_70, split_40_60, floating_pip, blurred_bg")
     gaming_killfeed_crop: Optional[str] = Field(default=None, description="Normalized crop x,y,w,h for killfeed overlay")
+    gaming_killfeed_ocr: bool = Field(default=False, description="Enable optional GPU-accelerated Killfeed/HUD OCR highlight detection")
     manual_crop: Optional[str] = Field(default=None, description="Normalized crop x,y,w,h for manual 9:16 vertical crop")
 
 
@@ -271,6 +272,8 @@ class JobRunRequest(BaseModel):
             cmd.extend(["--gaming-layout", str(self.gaming_layout)])
         if self.gaming_killfeed_crop:
             cmd.extend(["--gaming-killfeed", str(self.gaming_killfeed_crop)])
+        if self.gaming_killfeed_ocr:
+            cmd.append("--gaming-killfeed-ocr")
         if self.manual_crop:
             cmd.extend(["--manual-crop", str(self.manual_crop)])
 

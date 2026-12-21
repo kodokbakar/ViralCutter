@@ -15,6 +15,7 @@ def test_gaming_split_cli_flags_present():
     assert "--gaming-gameplay" in result.stdout
     assert "--gaming-layout" in result.stdout
     assert "--gaming-killfeed" in result.stdout
+    assert "--gaming-killfeed-ocr" in result.stdout
 
 def test_job_run_request_gaming_split_mapping():
     req = JobRunRequest(
@@ -23,7 +24,8 @@ def test_job_run_request_gaming_split_mapping():
         gaming_facecam_crop="0.1,0.2,0.3,0.4",
         gaming_gameplay_crop="0.2,0.3,0.4,0.5",
         gaming_layout="floating_pip",
-        gaming_killfeed_crop="0.7,0.1,0.25,0.1"
+        gaming_killfeed_crop="0.7,0.1,0.25,0.1",
+        gaming_killfeed_ocr=True,
     )
     args = req.to_cli_args(python_exec="python", script_path="main_improved.py")
     assert "--orientation" in args
@@ -36,6 +38,7 @@ def test_job_run_request_gaming_split_mapping():
     assert "floating_pip" in args
     assert "--gaming-killfeed" in args
     assert "0.7,0.1,0.25,0.1" in args
+    assert "--gaming-killfeed-ocr" in args
 
 def test_job_run_request_defaults():
     req = JobRunRequest(
@@ -46,3 +49,4 @@ def test_job_run_request_defaults():
     assert "9:16" in args
     assert "--gaming-facecam" not in args
     assert "--gaming-gameplay" not in args
+    assert "--gaming-killfeed-ocr" not in args
