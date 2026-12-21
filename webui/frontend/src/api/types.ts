@@ -360,10 +360,18 @@ export interface SubtitlePresetsResponse {
 }
 
 // Google Drive schemas
+export type GDriveTransferMode = 'symlink' | 'rclone' | 'oauth';
+
 export interface GDriveStatusResponse {
   available: boolean;
-  mode: 'colab_mount' | 'oauth' | 'unconfigured' | string;
+  mode: 'colab_mount' | 'oauth' | 'rclone' | 'unconfigured' | string;
   message: string;
+  rclone_available?: boolean;
+  rclone_remotes?: string[];
+  available_modes?: string[];
+  disk_free_bytes?: number | null;
+  disk_free_formatted?: string | null;
+  disk_total_bytes?: number | null;
 }
 
 export interface GDriveVideoItem {
@@ -373,18 +381,55 @@ export interface GDriveVideoItem {
   size_formatted: string;
   modified_time?: string | null;
   path?: string | null;
+  remote?: string | null;
+  source_mode?: 'colab_mount' | 'oauth' | 'rclone' | string | null;
 }
 
 export interface GDriveImportRequest {
   file_id?: string;
   file_path?: string;
   project_name?: string;
+  transfer_mode?: GDriveTransferMode;
+  remote?: string;
+  remote_path?: string;
+  expected_size?: number | null;
 }
 
 export interface GDriveImportResponse {
   status: string;
   video_path: string;
   project_folder: string;
+  transfer_id?: string | null;
+  mode?: string | null;
+  bytes_total?: number | null;
+  disk_free_bytes?: number | null;
+  disk_warning?: string | null;
+}
+
+export interface GDriveTransferStatusResponse {
+  transfer_id: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | string;
+  mode: string;
+  remote: string;
+  remote_path: string;
+  filename: string;
+  bytes_transferred: number;
+  total_bytes?: number | null;
+  percent: number;
+  speed?: string | null;
+  eta?: string | null;
+  video_path?: string | null;
+  project_folder?: string | null;
+  error?: string | null;
+  started_at: string;
+  ended_at?: string | null;
+  disk_warning?: string | null;
+}
+
+export interface GDriveTransferCancelResponse {
+  transfer_id: string;
+  status: string;
+  message: string;
 }
 
 export interface GDriveExportRequest {

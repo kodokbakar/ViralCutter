@@ -160,10 +160,31 @@ def download_drive_video(file_id, file_name=None, base_root="VIRALS"):
 
     output_path = os.path.join(project_folder, "input.mp4")
 
-    if os.path.exists(output_path) and os.path.getsize(output_path) > 1024:
-        print(f"Video already exists at: {output_path}")
-        print("Skipping download and reusing local file.")
-        return output_path, project_folder
+    raw_size = metadata.get("size")
+    expected_size = None
+    if raw_size is not None:
+        try:
+            parsed_size = int(raw_size)
+            if parsed_size >= 0:
+                expected_size = parsed_size
+        except (ValueError, TypeError):
+            expected_size = None
+
+    if os.path.exists(output_path):
+        actual_size = os.path.getsize(output_path)
+        if actual_size > 1024 and (expected_size is None or actual_size == expected_size):
+            print(f"Video already exists at: {output_path}")
+            print("Skipping download and reusing local file.")
+            return output_path, project_folder
+        if expected_size is not None and actual_size != expected_size:
+            print(
+                f"Existing file size mismatch ({actual_size} != {expected_size}). "
+                "Removing corrupt file and re-downloading."
+            )
+            try:
+                os.remove(output_path)
+            except OSError:
+                pass
 
     service = get_drive_service()
     request = service.files().get_media(fileId=file_id, supportsAllDrives=True)
@@ -171,17 +192,38 @@ def download_drive_video(file_id, file_name=None, base_root="VIRALS"):
     print(f"Downloading from Google Drive: {metadata.get('name')}")
     print(f"File ID: {file_id}")
 
-    with io.FileIO(output_path, "wb") as output_file:
-        downloader = MediaIoBaseDownload(output_file, request)
-        done = False
+    part_path = f"{output_path}.part"
+    try:
+        with io.FileIO(part_path, "wb") as output_file:
+            downloader = MediaIoBaseDownload(output_file, request)
+            done = False
 
-        while not done:
-            status, done = downloader.next_chunk()
-            if status:
-                print(f"[gdrive] {int(status.progress() * 100)}%", flush=True)
+            while not done:
+                status, done = downloader.next_chunk()
+                if status:
+                    print(f"[gdrive] {int(status.progress() * 100)}%", flush=True)
 
-    if not os.path.exists(output_path) or os.path.getsize(output_path) <= 1024:
-        raise RuntimeError("Downloaded Google Drive file is empty or missing.")
+        if not os.path.exists(part_path):
+            raise RuntimeError("Downloaded Google Drive file is empty or missing.")
+
+        part_size = os.path.getsize(part_path)
+        if part_size <= 1024:
+            raise RuntimeError("Downloaded Google Drive file is empty or missing.")
+
+        if expected_size is not None and part_size != expected_size:
+            raise RuntimeError(
+                f"Downloaded Google Drive file size mismatch: got {part_size} bytes, "
+                f"expected {expected_size} bytes."
+            )
+
+        os.replace(part_path, output_path)
+    except Exception:
+        if os.path.exists(part_path):
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+        raise
 
     print(f"Download complete: {output_path}")
     return output_path, project_folder

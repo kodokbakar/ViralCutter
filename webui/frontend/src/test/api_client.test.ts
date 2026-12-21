@@ -202,6 +202,31 @@ describe('API Client Layer', () => {
     );
   });
 
+  it('correctly dispatches gdriveApi rclone mode, transfer status, and cancel endpoints', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({}),
+    } as Response);
+
+    await gdriveApi.listVideos({ query: 'clip', mode: 'rclone', remote: 'gdrive' });
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      '/api/v1/gdrive/videos?query=clip&mode=rclone&remote=gdrive',
+      expect.objectContaining({ method: 'GET' })
+    );
+
+    await gdriveApi.getTransferStatus('tx/123');
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      '/api/v1/gdrive/transfers/tx%2F123',
+      expect.objectContaining({ method: 'GET' })
+    );
+
+    await gdriveApi.cancelTransfer('tx/123');
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      '/api/v1/gdrive/transfers/tx%2F123/cancel',
+      expect.objectContaining({ method: 'POST' })
+    );
+  });
+
   it('correctly handles HTTP API errors and throws ApiError', async () => {
     globalThis.fetch = vi.fn().mockResolvedValue({
       ok: false,

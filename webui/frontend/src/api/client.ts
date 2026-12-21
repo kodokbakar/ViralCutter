@@ -14,6 +14,8 @@ import type {
   GDriveImportRequest,
   GDriveImportResponse,
   GDriveStatusResponse,
+  GDriveTransferCancelResponse,
+  GDriveTransferStatusResponse,
   GDriveVideoItem,
   GeneratedClipItem,
   JobResponse,
@@ -524,11 +526,19 @@ export const gdriveApi = {
   getStatus: (): Promise<GDriveStatusResponse> =>
     request<GDriveStatusResponse>('/gdrive/status'),
 
-  listVideos: (params?: { query?: string; limit?: number; force_refresh?: boolean }): Promise<GDriveVideoItem[]> => {
+  listVideos: (params?: {
+    query?: string;
+    limit?: number;
+    force_refresh?: boolean;
+    mode?: string;
+    remote?: string;
+  }): Promise<GDriveVideoItem[]> => {
     const searchParams = new URLSearchParams();
     if (params?.query) searchParams.set('query', params.query);
     if (params?.limit) searchParams.set('limit', String(params.limit));
     if (params?.force_refresh) searchParams.set('force_refresh', 'true');
+    if (params?.mode) searchParams.set('mode', params.mode);
+    if (params?.remote) searchParams.set('remote', params.remote);
     const q = searchParams.toString();
     return request<GDriveVideoItem[]>(`/gdrive/videos${q ? `?${q}` : ''}`);
   },
@@ -537,6 +547,14 @@ export const gdriveApi = {
     request<GDriveImportResponse>('/gdrive/import', {
       method: 'POST',
       body: JSON.stringify(req),
+    }),
+
+  getTransferStatus: (transferId: string): Promise<GDriveTransferStatusResponse> =>
+    request<GDriveTransferStatusResponse>(`/gdrive/transfers/${encodeURIComponent(transferId)}`),
+
+  cancelTransfer: (transferId: string): Promise<GDriveTransferCancelResponse> =>
+    request<GDriveTransferCancelResponse>(`/gdrive/transfers/${encodeURIComponent(transferId)}/cancel`, {
+      method: 'POST',
     }),
 
   exportToDrive: (req: GDriveExportRequest): Promise<GDriveExportResponse> =>
