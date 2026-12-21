@@ -2,10 +2,29 @@ import os
 import re
 import sys
 import subprocess
+import threading
 from typing import Tuple, Optional, List
 
 DEFAULT_NVENC_PRESET: str = "p4"
 DEFAULT_NVENC_EXTRA_ARGS: Tuple[str, ...] = ("-rc", "vbr", "-cq", "23", "-b:v", "0")
+
+_HW_ENCODERS = ("h264_nvenc", "h264_amf", "h264_qsv")
+_DEFAULT_HW_RENDER_WORKERS = 2
+_NVENC_COND = threading.Condition()
+_NVENC_ACTIVE = 0
+_NVENC_FORCE_SERIAL = False
+_NVENC_SESSION_LIMIT_PATTERNS = (
+    "openencodesessionex",
+    "out of memory",
+    "incompatible client key",
+    "maximum number of simultaneous",
+    "simultaneous nvenc sessions",
+    "too many sessions",
+    "session limit",
+    "sessions limit",
+    "no free encode sessions",
+    "nv_enc_err_out_of_memory",
+)
 
 _HW_ENCODER_ERROR_KEYWORDS = (
     "nvenc", "cuda", "cuvid", "device",
@@ -34,6 +53,41 @@ def _is_nvenc_error(stderr) -> bool:
     """Returns True if stderr mentions a hardware encoder/CUDA/device failure."""
     text = _decode_stderr(stderr).lower().replace("no space left on device", "")
     return any(kw in text for kw in _HW_ENCODER_ERROR_KEYWORDS)
+
+def _is_nvenc_session_limit_error(stderr) -> bool:
+    """Returns True if stderr indicates an NVENC concurrent session-limit error."""
+    text = _decode_stderr(stderr).lower()
+    return any(pattern in text for pattern in _NVENC_SESSION_LIMIT_PATTERNS)
+
+def _run_ffmpeg_cmd(
+    cmd: List[str],
+    use_nvenc_slot: bool,
+    force_serial: bool = False,
+):
+    """Runs an FFmpeg command, optionally serializing NVENC jobs once forced."""
+    global _NVENC_ACTIVE, _NVENC_FORCE_SERIAL
+    run_kwargs = dict(
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        check=True,
+    )
+    if not use_nvenc_slot:
+        return subprocess.run(cmd, **run_kwargs)
+
+    with _NVENC_COND:
+        if force_serial:
+            _NVENC_FORCE_SERIAL = True
+        while _NVENC_FORCE_SERIAL and _NVENC_ACTIVE > 0:
+            _NVENC_COND.wait()
+        _NVENC_ACTIVE += 1
+    try:
+        return subprocess.run(cmd, **run_kwargs)
+    finally:
+        with _NVENC_COND:
+            _NVENC_ACTIVE -= 1
+            _NVENC_COND.notify_all()
 
 def _is_audio_error(stderr) -> bool:
     """Returns True if stderr indicates an audio copy/muxing failure."""
@@ -118,6 +172,7 @@ def get_max_render_workers(default_cap: int = 3) -> int:
     """
     Computes maximum worker threads for layout rendering and subtitle burning.
     Uses VIRALCUTTER_MAX_RENDER_WORKERS environment variable if set (clamped to >= 1).
+    When a hardware encoder is active, caps to min(default_cap, _DEFAULT_HW_RENDER_WORKERS).
     Otherwise computes min(default_cap, max(1, (os.cpu_count() or 2) // 2)).
     """
     env_workers = os.getenv("VIRALCUTTER_MAX_RENDER_WORKERS")
@@ -126,6 +181,9 @@ def get_max_render_workers(default_cap: int = 3) -> int:
             return max(1, int(str(env_workers).strip()))
         except (ValueError, TypeError):
             pass
+    codec = get_best_encoder()[0]
+    if codec in _HW_ENCODERS:
+        return max(1, min(default_cap, _DEFAULT_HW_RENDER_WORKERS))
     cpu_workers = max(1, (os.cpu_count() or 2) // 2)
     return max(1, min(default_cap, cpu_workers))
 
@@ -346,20 +404,31 @@ def _run_ffmpeg_with_fallbacks(
     5. CPU decode + current codec + audio aac (raises on failure)
     """
     global _CACHED_ENCODER
-    run_kwargs = dict(
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        errors="replace",
-        check=True,
-    )
     saw_nvenc_error = False
     tried_aac = False
+    session_retried = False
     err = ""
+
+    def _run_with_session_retry(cmd_to_run: List[str], current_codec: str):
+        nonlocal session_retried
+        use_nvenc = current_codec == "h264_nvenc"
+        try:
+            _run_ffmpeg_cmd(cmd_to_run, use_nvenc_slot=use_nvenc)
+        except subprocess.CalledProcessError as exc:
+            if (
+                current_codec == "h264_nvenc"
+                and not session_retried
+                and _is_nvenc_session_limit_error(exc.stderr)
+                and (_CACHED_ENCODER is None or _CACHED_ENCODER[0] == "h264_nvenc")
+            ):
+                session_retried = True
+                _run_ffmpeg_cmd(cmd_to_run, use_nvenc_slot=True, force_serial=True)
+            else:
+                raise
 
     cmd = build_cmd_fn(hwaccel_args, codec, preset, extra_args, "copy")
     try:
-        subprocess.run(cmd, **run_kwargs)
+        _run_with_session_retry(cmd, codec)
         return codec, preset, extra_args
     except subprocess.CalledProcessError as exc:
         err = _decode_stderr(exc.stderr)
@@ -369,7 +438,7 @@ def _run_ffmpeg_with_fallbacks(
         tried_aac = True
         cmd_hw_aac = build_cmd_fn(hwaccel_args, codec, preset, extra_args, "aac")
         try:
-            subprocess.run(cmd_hw_aac, **run_kwargs)
+            _run_ffmpeg_cmd(cmd_hw_aac, use_nvenc_slot=(codec == "h264_nvenc"))
             return codec, preset, extra_args
         except subprocess.CalledProcessError as exc:
             err = _decode_stderr(exc.stderr)
@@ -378,7 +447,7 @@ def _run_ffmpeg_with_fallbacks(
     if hwaccel_args:
         cmd_cpu_decode = build_cmd_fn([], codec, preset, extra_args, "aac" if tried_aac else "copy")
         try:
-            subprocess.run(cmd_cpu_decode, **run_kwargs)
+            _run_with_session_retry(cmd_cpu_decode, codec)
             return codec, preset, extra_args
         except subprocess.CalledProcessError as exc:
             if codec == "libx264" and tried_aac:
@@ -394,13 +463,13 @@ def _run_ffmpeg_with_fallbacks(
         if not tried_aac:
             cmd_cpu = build_cmd_fn([], codec, preset, extra_args, "copy")
             try:
-                subprocess.run(cmd_cpu, **run_kwargs)
+                _run_ffmpeg_cmd(cmd_cpu, use_nvenc_slot=(codec == "h264_nvenc"))
                 return codec, preset, extra_args
             except subprocess.CalledProcessError:
                 pass
 
     cmd_aac = build_cmd_fn([], codec, preset, extra_args, "aac")
-    subprocess.run(cmd_aac, **run_kwargs)
+    _run_ffmpeg_cmd(cmd_aac, use_nvenc_slot=(codec == "h264_nvenc"))
     return codec, preset, extra_args
 
 def render_gaming_split_clip(

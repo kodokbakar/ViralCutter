@@ -899,3 +899,276 @@ def test_run_ffmpeg_with_fallbacks_libx264_hwaccel_audio_error_no_duplicate_aac(
     assert commands_executed[1][commands_executed[1].index("-c:a") + 1] == "aac"
     assert "-hwaccel" not in commands_executed[2]
     assert commands_executed[2][commands_executed[2].index("-c:a") + 1] == "aac"
+
+
+@pytest.mark.parametrize(
+    "err_stderr",
+    [
+        "out of memory",
+        b"out of memory",
+        "incompatible client key",
+        b"incompatible client key",
+        "OpenEncodeSessionEx failed",
+        b"OpenEncodeSessionEx failed",
+        "Maximum number of simultaneous nvenc sessions reached",
+        b"Maximum number of simultaneous nvenc sessions reached",
+    ],
+)
+def test_nvenc_session_limit_retries_sequentially_and_keeps_nvenc(tmp_path, monkeypatch, err_stderr):
+    monkeypatch.setattr(gaming_split, "_NVENC_FORCE_SERIAL", False)
+    monkeypatch.setattr(gaming_split, "_NVENC_ACTIVE", 0)
+
+    in_video = tmp_path / "in.mp4"
+    in_video.write_text("fake video")
+    out_video = tmp_path / "out.mp4"
+    sub_file = tmp_path / "subs.ass"
+    sub_file.write_text("subs")
+
+    commands_executed = []
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        commands_executed.append(list(cmd))
+        if len(commands_executed) == 1:
+            raise subprocess.CalledProcessError(1, cmd, stderr=err_stderr)
+        return MagicMock(returncode=0)
+
+    cached = ("h264_nvenc", "p4", ["-rc", "vbr", "-cq", "23", "-b:v", "0"])
+    with patch("scripts.gaming_split._CACHED_HWACCEL", ("-hwaccel", "cuda")), \
+         patch("scripts.gaming_split._CACHED_ENCODER", cached), \
+         patch("scripts.gaming_split.probe_video_dimensions", return_value=(1920, 1080)), \
+         patch("subprocess.run", side_effect=fake_subprocess_run):
+
+        res = gaming_split.render_gaming_split_clip(
+            str(in_video),
+            str(out_video),
+            subtitle_ass_path=str(sub_file),
+        )
+        assert res == str(out_video)
+        assert res.subtitles_burned is True
+        assert gaming_split._CACHED_ENCODER == cached
+        assert gaming_split._NVENC_FORCE_SERIAL is True
+        assert gaming_split._NVENC_ACTIVE == 0
+        assert len(commands_executed) == 2
+        assert commands_executed[0] == commands_executed[1]
+        assert "-hwaccel" in commands_executed[1]
+        assert "[v_out]" in commands_executed[1]
+        assert commands_executed[1][commands_executed[1].index("-c:v") + 1] == "h264_nvenc"
+
+
+def test_nvenc_session_limit_persistent_failure_retries_once_then_demotes_libx264(tmp_path, monkeypatch):
+    monkeypatch.setattr(gaming_split, "_NVENC_FORCE_SERIAL", False)
+    monkeypatch.setattr(gaming_split, "_NVENC_ACTIVE", 0)
+
+    in_video = tmp_path / "in.mp4"
+    in_video.write_text("fake video")
+    out_video = tmp_path / "out.mp4"
+
+    commands_executed = []
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        commands_executed.append(list(cmd))
+        if cmd[cmd.index("-c:v") + 1] == "h264_nvenc":
+            raise subprocess.CalledProcessError(1, cmd, stderr="OpenEncodeSessionEx failed")
+        return MagicMock(returncode=0)
+
+    cached = ("h264_nvenc", "p4", ["-rc", "vbr", "-cq", "23", "-b:v", "0"])
+    with patch("scripts.gaming_split._CACHED_HWACCEL", ("-hwaccel", "cuda")), \
+         patch("scripts.gaming_split._CACHED_ENCODER", cached), \
+         patch("scripts.gaming_split.probe_video_dimensions", return_value=(1920, 1080)), \
+         patch("subprocess.run", side_effect=fake_subprocess_run):
+
+        res = gaming_split.render_gaming_split_clip(str(in_video), str(out_video))
+        assert res == str(out_video)
+        assert gaming_split._CACHED_ENCODER == ("libx264", "ultrafast", ["-crf", "18"])
+        assert gaming_split._NVENC_FORCE_SERIAL is True
+        assert gaming_split._NVENC_ACTIVE == 0
+        # Call 1: cuda+nvenc+copy; Call 2: retry cuda+nvenc+copy; Call 3: cpu+nvenc+copy (no 2nd session retry); Call 4: cpu+libx264+copy
+        assert len(commands_executed) == 4
+        assert commands_executed[0] == commands_executed[1]
+        assert "-hwaccel" in commands_executed[0]
+        assert "-hwaccel" not in commands_executed[2]
+        assert commands_executed[2][commands_executed[2].index("-c:v") + 1] == "h264_nvenc"
+        assert "-hwaccel" not in commands_executed[3]
+        assert commands_executed[3][commands_executed[3].index("-c:v") + 1] == "libx264"
+
+
+def test_non_nvenc_out_of_memory_does_not_trigger_nvenc_serial(tmp_path, monkeypatch):
+    monkeypatch.setattr(gaming_split, "_NVENC_FORCE_SERIAL", False)
+    monkeypatch.setattr(gaming_split, "_NVENC_ACTIVE", 0)
+
+    in_video = tmp_path / "in.mp4"
+    in_video.write_text("fake video")
+    out_video = tmp_path / "out.mp4"
+
+    commands_executed = []
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        commands_executed.append(list(cmd))
+        raise subprocess.CalledProcessError(1, cmd, stderr="out of memory")
+
+    with patch("scripts.gaming_split._CACHED_HWACCEL", ()), \
+         patch("scripts.gaming_split._CACHED_ENCODER", ("libx264", "ultrafast", ["-crf", "18"])), \
+         patch("scripts.gaming_split.probe_video_dimensions", return_value=(1920, 1080)), \
+         patch("subprocess.run", side_effect=fake_subprocess_run):
+
+        with pytest.raises(subprocess.CalledProcessError):
+            gaming_split.render_manual_crop_clip(str(in_video), str(out_video))
+
+        assert gaming_split._NVENC_FORCE_SERIAL is False
+        assert gaming_split._NVENC_ACTIVE == 0
+        # Only normal copy -> aac fallback on libx264, no NVENC session retry
+        assert len(commands_executed) == 2
+
+
+def test_nvenc_session_limit_stderr_none(tmp_path, monkeypatch):
+    monkeypatch.setattr(gaming_split, "_NVENC_FORCE_SERIAL", False)
+    monkeypatch.setattr(gaming_split, "_NVENC_ACTIVE", 0)
+
+    assert gaming_split._is_nvenc_session_limit_error(None) is False
+
+    in_video = tmp_path / "in.mp4"
+    in_video.write_text("fake video")
+    out_video = tmp_path / "out.mp4"
+
+    commands_executed = []
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        commands_executed.append(list(cmd))
+        if cmd[cmd.index("-c:v") + 1] == "h264_nvenc":
+            raise subprocess.CalledProcessError(1, cmd, stderr=None)
+        return MagicMock(returncode=0)
+
+    cached = ("h264_nvenc", "p4", ["-rc", "vbr", "-cq", "23", "-b:v", "0"])
+    with patch("scripts.gaming_split._CACHED_HWACCEL", ()), \
+         patch("scripts.gaming_split._CACHED_ENCODER", cached), \
+         patch("scripts.gaming_split.probe_video_dimensions", return_value=(1920, 1080)), \
+         patch("subprocess.run", side_effect=fake_subprocess_run):
+
+        res = gaming_split.render_manual_crop_clip(str(in_video), str(out_video))
+        assert res == str(out_video)
+        assert gaming_split._NVENC_FORCE_SERIAL is False
+        assert gaming_split._NVENC_ACTIVE == 0
+        assert gaming_split._CACHED_ENCODER == cached
+        assert len(commands_executed) == 2
+        assert commands_executed[0][commands_executed[0].index("-c:v") + 1] == "h264_nvenc"
+        assert commands_executed[1][commands_executed[1].index("-c:v") + 1] == "libx264"
+
+
+def test_nvenc_session_limit_waits_for_active_thread_no_deadlock(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    monkeypatch.setattr(gaming_split, "_NVENC_FORCE_SERIAL", False)
+    monkeypatch.setattr(gaming_split, "_NVENC_ACTIVE", 0)
+
+    in1 = tmp_path / "in1.mp4"
+    in2 = tmp_path / "in2.mp4"
+    in1.write_text("fake1")
+    in2.write_text("fake2")
+    out1 = tmp_path / "out1.mp4"
+    out2 = tmp_path / "out2.mp4"
+
+    # Phase 1: Healthy NVENC runs overlap concurrently
+    overlap_barrier = threading.Barrier(2, timeout=5)
+    errors = []
+
+    def healthy_run(cmd, *args, **kwargs):
+        overlap_barrier.wait()
+        return MagicMock(returncode=0)
+
+    cached = ("h264_nvenc", "p4", ["-rc", "vbr", "-cq", "23", "-b:v", "0"])
+    with patch("scripts.gaming_split._CACHED_HWACCEL", ()), \
+         patch("scripts.gaming_split._CACHED_ENCODER", cached), \
+         patch("scripts.gaming_split.probe_video_dimensions", return_value=(1920, 1080)), \
+         patch("subprocess.run", side_effect=healthy_run):
+
+        def _worker(src, dst):
+            try:
+                gaming_split.render_manual_crop_clip(str(src), str(dst))
+            except Exception as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_worker, args=(in1, out1))
+        t2 = threading.Thread(target=_worker, args=(in2, out2))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+
+    assert not errors
+    assert not t1.is_alive() and not t2.is_alive()
+    assert gaming_split._NVENC_ACTIVE == 0
+    assert gaming_split._NVENC_FORCE_SERIAL is False
+
+    # Phase 2: Session limit forces waiting for active thread to finish, serial retries succeed keeping NVENC, no deadlock
+    both_entered = threading.Barrier(2, timeout=5)
+    t2_release = threading.Event()
+    t1_retry_started = threading.Event()
+    t1_failed_once = threading.Event()
+    state_lock = threading.Lock()
+    call_counts = {}
+    retry_active = 0
+    max_retry_active = 0
+    phase2_errors = []
+
+    def session_limit_then_ok(cmd, *args, **kwargs):
+        nonlocal retry_active, max_retry_active
+        key = cmd[cmd.index("-i") + 1]
+        with state_lock:
+            count = call_counts.get(key, 0) + 1
+            call_counts[key] = count
+
+        if count == 1:
+            both_entered.wait()
+            if key == str(in2):
+                assert t2_release.wait(timeout=5)
+            else:
+                t1_failed_once.set()
+            raise subprocess.CalledProcessError(1, cmd, stderr="OpenEncodeSessionEx failed")
+
+        # Serial retry
+        if key == str(in1):
+            t1_retry_started.set()
+        with state_lock:
+            retry_active += 1
+            if retry_active > max_retry_active:
+                max_retry_active = retry_active
+        try:
+            time.sleep(0.05)
+            return MagicMock(returncode=0)
+        finally:
+            with state_lock:
+                retry_active -= 1
+
+    with patch("scripts.gaming_split._CACHED_HWACCEL", ()), \
+         patch("scripts.gaming_split._CACHED_ENCODER", cached), \
+         patch("scripts.gaming_split.probe_video_dimensions", return_value=(1920, 1080)), \
+         patch("subprocess.run", side_effect=session_limit_then_ok):
+
+        def _worker2(src, dst):
+            try:
+                gaming_split.render_manual_crop_clip(str(src), str(dst))
+            except Exception as exc:
+                phase2_errors.append(exc)
+
+        w1 = threading.Thread(target=_worker2, args=(in1, out1))
+        w2 = threading.Thread(target=_worker2, args=(in2, out2))
+        w1.start()
+        w2.start()
+
+        assert t1_failed_once.wait(timeout=5)
+        # w1 must wait while w2 is still active in its first NVENC call
+        assert not t1_retry_started.wait(timeout=0.1)
+        t2_release.set()
+
+        w1.join(timeout=5)
+        w2.join(timeout=5)
+
+        assert gaming_split._CACHED_ENCODER == cached
+
+    assert not phase2_errors
+    assert not w1.is_alive() and not w2.is_alive()
+    assert t1_retry_started.is_set()
+    assert max_retry_active == 1
+    assert gaming_split._NVENC_FORCE_SERIAL is True
+    assert gaming_split._NVENC_ACTIVE == 0
