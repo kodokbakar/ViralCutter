@@ -303,3 +303,94 @@ def test_burn_subtitles_skip_clips_with_clean_clip_name_variations(tmp_path):
         )
         # Should be skipped!
         assert len(burned_calls) == 0
+
+
+def test_burn_video_file_uses_balanced_nvenc_vbr_cq_args(tmp_path):
+    video_path = str(tmp_path / "in.mp4")
+    (tmp_path / "in.mp4").write_bytes(b"fake video")
+    sub_path = str(tmp_path / "in.ass")
+    (tmp_path / "in.ass").write_text("[Script Info]\n")
+    out_path = str(tmp_path / "out.mp4")
+
+    commands_executed = []
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        if cmd and cmd[0] == "ffmpeg":
+            commands_executed.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    with patch("scripts.burn_subtitles._NVENC_AVAILABLE", None), \
+         patch("subprocess.run", side_effect=fake_subprocess_run), \
+         patch("scripts.burn_subtitles._validate_render", return_value=True):
+
+        ok, msg, val = burn_subtitles.burn_video_file(video_path, sub_path, out_path)
+        assert ok is True
+        assert len(commands_executed) == 1
+        cmd = commands_executed[0]
+        assert cmd[cmd.index("-c:v") + 1] == "h264_nvenc"
+        assert cmd[cmd.index("-preset") + 1] == "p4"
+        assert cmd[cmd.index("-rc") + 1] == "vbr"
+        assert cmd[cmd.index("-cq") + 1] == "23"
+        assert cmd[cmd.index("-b:v") + 1] == "0"
+        assert "5M" not in cmd
+
+
+def test_burn_video_file_non_nvenc_bytes_stderr_preserves_nvenc(tmp_path):
+    video_path = str(tmp_path / "in.mp4")
+    (tmp_path / "in.mp4").write_bytes(b"fake video")
+    sub_path = str(tmp_path / "in.ass")
+    (tmp_path / "in.ass").write_text("[Script Info]\n")
+    out_1 = str(tmp_path / "out1.mp4")
+    out_2 = str(tmp_path / "out2.mp4")
+
+    def fake_non_nvenc_bytes(cmd, *args, **kwargs):
+        if "-c:v" in cmd and cmd[cmd.index("-c:v") + 1] == "h264_nvenc":
+            raise subprocess.CalledProcessError(1, cmd, stderr=b"subtitle filter error")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    with patch("scripts.burn_subtitles._NVENC_AVAILABLE", None), \
+         patch("subprocess.run", side_effect=fake_non_nvenc_bytes), \
+         patch("scripts.burn_subtitles._validate_render", return_value=True):
+
+        ok1, _, _ = burn_subtitles.burn_video_file(video_path, sub_path, out_1)
+        assert ok1 is True
+        assert burn_subtitles._NVENC_AVAILABLE is not False
+
+    def fake_nvenc_bytes(cmd, *args, **kwargs):
+        if "-c:v" in cmd and cmd[cmd.index("-c:v") + 1] == "h264_nvenc":
+            raise subprocess.CalledProcessError(1, cmd, stderr=b"Cannot load libcuda.so.1")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    with patch("scripts.burn_subtitles._NVENC_AVAILABLE", None), \
+         patch("subprocess.run", side_effect=fake_nvenc_bytes), \
+         patch("scripts.burn_subtitles._validate_render", return_value=True):
+
+        ok2, _, _ = burn_subtitles.burn_video_file(video_path, sub_path, out_2)
+        assert ok2 is True
+        assert burn_subtitles._NVENC_AVAILABLE is False
+
+
+def test_burn_video_file_subprocess_captures_stderr(tmp_path):
+    video_path = str(tmp_path / "in.mp4")
+    (tmp_path / "in.mp4").write_bytes(b"fake video")
+    sub_path = str(tmp_path / "in.ass")
+    (tmp_path / "in.ass").write_text("[Script Info]\n")
+    out_path = str(tmp_path / "out.mp4")
+
+    captured_kwargs = []
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        if cmd and cmd[0] == "ffmpeg":
+            captured_kwargs.append(kwargs)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    with patch("scripts.burn_subtitles._NVENC_AVAILABLE", None), \
+         patch("subprocess.run", side_effect=fake_subprocess_run), \
+         patch("scripts.burn_subtitles._validate_render", return_value=True):
+
+        ok, _, _ = burn_subtitles.burn_video_file(video_path, sub_path, out_path)
+        assert ok is True
+        assert len(captured_kwargs) == 1
+        kw = captured_kwargs[0]
+        assert kw.get("stderr") == subprocess.PIPE
+        assert kw.get("text") is True
+        assert kw.get("errors") == "replace"
+        assert "stdout" not in kw

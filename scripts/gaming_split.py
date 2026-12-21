@@ -4,6 +4,42 @@ import sys
 import subprocess
 from typing import Tuple, Optional, List
 
+DEFAULT_NVENC_PRESET: str = "p4"
+DEFAULT_NVENC_EXTRA_ARGS: Tuple[str, ...] = ("-rc", "vbr", "-cq", "23", "-b:v", "0")
+
+_HW_ENCODER_ERROR_KEYWORDS = (
+    "nvenc", "cuda", "cuvid", "device",
+    "openencodesessionex", "incompatible client key",
+    "maximum number of simultaneous", "out of memory",
+    "no capable devices", "cannot load libcuda", "cannot load nvcuda",
+    "driver version", "failed to initialize encoder", "error while opening encoder",
+    "amf", "qsv", "mfx", "hwupload", "hwdownload",
+)
+
+_AUDIO_ERROR_KEYWORDS = (
+    "cannot copy", "codec not currently supported in container",
+    "could not write header", "tag mp4a", "tag not found",
+    "could not find tag for codec", "audio codec",
+)
+
+def _decode_stderr(stderr) -> str:
+    """Safely decodes subprocess stderr (bytes, str, or None) to str."""
+    if stderr is None:
+        return ""
+    if isinstance(stderr, (bytes, bytearray)):
+        return stderr.decode("utf-8", errors="replace")
+    return str(stderr)
+
+def _is_nvenc_error(stderr) -> bool:
+    """Returns True if stderr mentions a hardware encoder/CUDA/device failure."""
+    text = _decode_stderr(stderr).lower().replace("no space left on device", "")
+    return any(kw in text for kw in _HW_ENCODER_ERROR_KEYWORDS)
+
+def _is_audio_error(stderr) -> bool:
+    """Returns True if stderr indicates an audio copy/muxing failure."""
+    text = _decode_stderr(stderr).lower()
+    return any(kw in text for kw in _AUDIO_ERROR_KEYWORDS)
+
 _CACHED_ENCODER = ("libx264", "ultrafast", ["-crf", "18"]) if "pytest" in sys.modules else None
 _CACHED_HWACCEL: Optional[Tuple[str, ...]] = () if "pytest" in sys.modules else None
 
@@ -63,7 +99,7 @@ def get_best_encoder() -> Tuple[str, str, List[str]]:
                     capture_output=True,
                     check=True
                 )
-                _CACHED_ENCODER = ("h264_nvenc", "p1", ["-b:v", "5M"])
+                _CACHED_ENCODER = ("h264_nvenc", DEFAULT_NVENC_PRESET, list(DEFAULT_NVENC_EXTRA_ARGS))
                 return _CACHED_ENCODER
             except Exception:
                 pass
@@ -301,41 +337,70 @@ def _run_ffmpeg_with_fallbacks(
     """
     Runs FFmpeg with ordered per-clip fallbacks:
     1. hwaccel_args + codec + audio copy
-    2. (if hwaccel_args non-empty) CPU decode + same codec + audio copy
+    2. (audio-only error fast path, if hwaccel_args or codec != "libx264")
+       same hwaccel_args + same codec + audio aac (preserves NVDEC & NVENC)
+    3. (if hwaccel_args non-empty) CPU decode + same codec + (aac if tried_aac else copy)
        (does not mutate _CACHED_ENCODER or _CACHED_HWACCEL)
-    3. (if codec != "libx264") CPU decode + libx264 + audio copy
-       (downgrades _CACHED_ENCODER to libx264)
-    4. CPU decode + current codec + audio aac (raises on failure)
+    4. (if codec != "libx264") CPU decode + libx264 + audio copy (skipped if tried_aac)
+       (downgrades _CACHED_ENCODER to libx264 ONLY if a hardware encoder error was seen)
+    5. CPU decode + current codec + audio aac (raises on failure)
     """
     global _CACHED_ENCODER
+    run_kwargs = dict(
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        check=True,
+    )
+    saw_nvenc_error = False
+    tried_aac = False
+    err = ""
 
     cmd = build_cmd_fn(hwaccel_args, codec, preset, extra_args, "copy")
     try:
-        subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+        subprocess.run(cmd, **run_kwargs)
         return codec, preset, extra_args
-    except subprocess.CalledProcessError:
-        pass
+    except subprocess.CalledProcessError as exc:
+        err = _decode_stderr(exc.stderr)
+        saw_nvenc_error |= _is_nvenc_error(err)
+
+    if (codec != "libx264" or hwaccel_args) and _is_audio_error(err) and not _is_nvenc_error(err):
+        tried_aac = True
+        cmd_hw_aac = build_cmd_fn(hwaccel_args, codec, preset, extra_args, "aac")
+        try:
+            subprocess.run(cmd_hw_aac, **run_kwargs)
+            return codec, preset, extra_args
+        except subprocess.CalledProcessError as exc:
+            err = _decode_stderr(exc.stderr)
+            saw_nvenc_error |= _is_nvenc_error(err)
 
     if hwaccel_args:
-        cmd_cpu_decode = build_cmd_fn([], codec, preset, extra_args, "copy")
+        cmd_cpu_decode = build_cmd_fn([], codec, preset, extra_args, "aac" if tried_aac else "copy")
         try:
-            subprocess.run(cmd_cpu_decode, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+            subprocess.run(cmd_cpu_decode, **run_kwargs)
             return codec, preset, extra_args
-        except subprocess.CalledProcessError:
-            pass
+        except subprocess.CalledProcessError as exc:
+            if codec == "libx264" and tried_aac:
+                raise
+            err = _decode_stderr(exc.stderr)
+            saw_nvenc_error |= _is_nvenc_error(err)
 
     if codec != "libx264":
-        _CACHED_ENCODER = ("libx264", "ultrafast", ["-crf", "18"])
-        codec, preset, extra_args = _CACHED_ENCODER
-        cmd_cpu = build_cmd_fn([], codec, preset, extra_args, "copy")
-        try:
-            subprocess.run(cmd_cpu, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-            return codec, preset, extra_args
-        except subprocess.CalledProcessError:
-            pass
+        cpu_fallback = ("libx264", "ultrafast", ["-crf", "18"])
+        if saw_nvenc_error:
+            _CACHED_ENCODER = cpu_fallback
+        codec, preset, extra_args = cpu_fallback
+        if not tried_aac:
+            cmd_cpu = build_cmd_fn([], codec, preset, extra_args, "copy")
+            try:
+                subprocess.run(cmd_cpu, **run_kwargs)
+                return codec, preset, extra_args
+            except subprocess.CalledProcessError:
+                pass
 
     cmd_aac = build_cmd_fn([], codec, preset, extra_args, "aac")
-    subprocess.run(cmd_aac, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    subprocess.run(cmd_aac, **run_kwargs)
     return codec, preset, extra_args
 
 def render_gaming_split_clip(
@@ -366,6 +431,7 @@ def render_gaming_split_clip(
         def _build_cmd(hw_args, c, p, extra, a_codec):
             return [
                 "ffmpeg", "-y",
+                "-hide_banner", "-loglevel", "error",
                 *hw_args,
                 "-i", input_path,
                 "-filter_complex", filter_str,
@@ -444,6 +510,7 @@ def render_manual_crop_clip(
     def _build_cmd(hw_args, c, p, extra, a_codec):
         return [
             "ffmpeg", "-y",
+            "-hide_banner", "-loglevel", "error",
             *hw_args,
             "-i", input_path,
             "-vf", vf,

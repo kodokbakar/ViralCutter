@@ -7,7 +7,13 @@ import subprocess
 import threading
 import concurrent.futures
 
-from scripts.gaming_split import get_max_render_workers
+from scripts.gaming_split import (
+    DEFAULT_NVENC_EXTRA_ARGS,
+    DEFAULT_NVENC_PRESET,
+    _decode_stderr,
+    _is_nvenc_error,
+    get_max_render_workers,
+)
 
 # Explicitly flush all standard output prints immediately with thread safety
 _print_lock = threading.Lock()
@@ -394,12 +400,7 @@ def burn_video_file(
         )
 
         if encoder == "h264_nvenc":
-            command.extend(
-                [
-                    "-b:v",
-                    "5M",
-                ]
-            )
+            command.extend(list(DEFAULT_NVENC_EXTRA_ARGS))
         else:
             command.extend(
                 [
@@ -435,7 +436,9 @@ def burn_video_file(
         subprocess.run(
             command,
             check=True,
+            stderr=subprocess.PIPE,
             text=True,
+            errors="replace",
         )
 
         return _validate_render(
@@ -448,7 +451,7 @@ def burn_video_file(
         try:
             validation = run_ffmpeg(
                 "h264_nvenc",
-                "p1",
+                DEFAULT_NVENC_PRESET,
             )
             _NVENC_AVAILABLE = True
             return (
@@ -461,9 +464,8 @@ def burn_video_file(
                 nvenc_error,
                 subprocess.CalledProcessError,
             ):
-                nvenc_detail = (
+                nvenc_detail = _decode_stderr(
                     nvenc_error.stderr
-                    or ""
                 ).strip()
             else:
                 nvenc_detail = str(
@@ -471,8 +473,8 @@ def burn_video_file(
                 ).strip()
 
             is_complex = bool(valid_broll or watermark_enabled or broll_items)
-            is_nvenc_err = any(kw in nvenc_detail.lower() for kw in ("nvenc", "cuda", "device"))
-            if not is_complex or is_nvenc_err:
+            is_nvenc_err = _is_nvenc_error(nvenc_detail)
+            if is_nvenc_err or (not nvenc_detail and not is_complex):
                 _NVENC_AVAILABLE = False
             print(
                 "NVENC render failed. "
