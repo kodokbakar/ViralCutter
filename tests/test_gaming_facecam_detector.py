@@ -1470,3 +1470,131 @@ def test_extract_facecam_scratch_disk_usage_exception_returns_none():
 
     assert res is None
     assert not mock_run.called
+
+
+def test_extract_facecam_scratch_encoder_helper_error_uses_nvdec_then_cpu_libx264():
+    import collections
+    import subprocess
+    from unittest.mock import patch
+
+    Usage = collections.namedtuple("Usage", ["total", "used", "free"])
+    created_files = []
+    usage = Usage(1000 * 1024 * 1024, 100 * 1024 * 1024, 900 * 1024 * 1024)
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        if len(calls) == 1:
+            with open(cmd[-1], "wb") as w:
+                w.write(b"partial")
+            raise subprocess.CalledProcessError(1, cmd)
+        with open(cmd[-1], "wb") as w:
+            w.write(b"ok")
+
+    with patch("shutil.disk_usage", return_value=usage), \
+         patch("tempfile.NamedTemporaryFile", side_effect=_make_fake_temp_factory(created_files, write_bytes=b"")), \
+         patch("scripts.gaming_split.get_best_hwaccel", return_value=["-hwaccel", "cuda"]), \
+         patch("scripts.gaming_split.get_best_encoder", side_effect=RuntimeError("encoder boom")), \
+         patch("subprocess.run", side_effect=fake_run):
+        res = extract_facecam_scratch_video("video.mp4", "0.68,0.05,0.28,0.22")
+
+    try:
+        assert res is not None
+        assert len(calls) == 2
+        assert calls[0].index("-hwaccel") < calls[0].index("-i")
+        assert "-hwaccel_output_format" not in calls[0]
+        assert calls[0][calls[0].index("-c:v") + 1] == "libx264"
+        assert calls[0][calls[0].index("-crf") + 1] == "28"
+        assert "-hwaccel" not in calls[1]
+        assert calls[1][calls[1].index("-c:v") + 1] == "libx264"
+        assert calls[1][calls[1].index("-crf") + 1] == "28"
+    finally:
+        for p in created_files:
+            if os.path.exists(p):
+                os.remove(p)
+
+
+@pytest.mark.parametrize("exc", [FileNotFoundError("ffmpeg missing"), OSError("io error")])
+def test_extract_facecam_scratch_os_errors_fail_fast_no_retry(exc):
+    import collections
+    from unittest.mock import patch
+
+    Usage = collections.namedtuple("Usage", ["total", "used", "free"])
+    created_files = []
+    usage = Usage(1000 * 1024 * 1024, 100 * 1024 * 1024, 900 * 1024 * 1024)
+
+    with patch("shutil.disk_usage", return_value=usage), \
+         patch("tempfile.NamedTemporaryFile", side_effect=_make_fake_temp_factory(created_files)), \
+         patch("scripts.gaming_split.get_best_hwaccel", return_value=["-hwaccel", "cuda"]), \
+         patch("scripts.gaming_split.get_best_encoder", return_value=("h264_nvenc", "p1", ["-b:v", "5M"])), \
+         patch("subprocess.run", side_effect=exc) as mock_run:
+        res = extract_facecam_scratch_video("video.mp4", "0.68,0.05,0.28,0.22")
+
+    assert res is None
+    assert mock_run.call_count == 1
+    assert len(created_files) == 1
+    assert not os.path.exists(created_files[0])
+
+
+def test_extract_facecam_scratch_amf_encoder_capped_at_1m():
+    import collections
+    from unittest.mock import patch
+
+    Usage = collections.namedtuple("Usage", ["total", "used", "free"])
+    created_files = []
+    usage = Usage(1000 * 1024 * 1024, 100 * 1024 * 1024, 900 * 1024 * 1024)
+
+    with patch("shutil.disk_usage", return_value=usage), \
+         patch("tempfile.NamedTemporaryFile", side_effect=_make_fake_temp_factory(created_files)), \
+         patch("scripts.gaming_split.get_best_hwaccel", return_value=[]), \
+         patch("scripts.gaming_split.get_best_encoder", return_value=("h264_amf", "speed", ["-b:v", "5M"])), \
+         patch("subprocess.run") as mock_run:
+        res = extract_facecam_scratch_video("video.mp4", "0.68,0.05,0.28,0.22")
+
+    try:
+        assert res is not None
+        assert mock_run.call_count == 1
+        cmd = mock_run.call_args[0][0]
+        assert "-hwaccel" not in cmd
+        assert cmd[cmd.index("-c:v") + 1] == "h264_amf"
+        assert cmd[cmd.index("-preset") + 1] == "speed"
+        assert cmd[cmd.index("-b:v") + 1] == "1M"
+    finally:
+        for p in created_files:
+            if os.path.exists(p):
+                os.remove(p)
+
+
+def test_extract_facecam_scratch_zero_byte_with_hw_no_retry_cleanup():
+    import collections
+    from unittest.mock import patch
+
+    Usage = collections.namedtuple("Usage", ["total", "used", "free"])
+    created_files = []
+    usage = Usage(1000 * 1024 * 1024, 100 * 1024 * 1024, 900 * 1024 * 1024)
+
+    with patch("shutil.disk_usage", return_value=usage), \
+         patch("tempfile.NamedTemporaryFile", side_effect=_make_fake_temp_factory(created_files, write_bytes=b"")), \
+         patch("scripts.gaming_split.get_best_hwaccel", return_value=["-hwaccel", "cuda"]), \
+         patch("scripts.gaming_split.get_best_encoder", return_value=("h264_nvenc", "p1", ["-b:v", "5M"])), \
+         patch("subprocess.run") as mock_run:
+        res = extract_facecam_scratch_video("video.mp4", "0.68,0.05,0.28,0.22")
+
+    assert res is None
+    assert mock_run.call_count == 1
+    assert len(created_files) == 1
+    assert not os.path.exists(created_files[0])
+
+
+@pytest.mark.parametrize(
+    "max_ts,expected",
+    [
+        (0.0, 120),
+        (3600.0, 600),
+        (float("nan"), 300),
+    ],
+)
+def test_compute_scratch_timeout_extra_bounds(max_ts, expected):
+    from scripts.gaming_facecam_detector import _compute_scratch_timeout
+
+    assert _compute_scratch_timeout(max_ts) == expected
