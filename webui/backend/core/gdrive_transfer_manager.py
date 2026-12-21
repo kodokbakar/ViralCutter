@@ -29,14 +29,22 @@ def _now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
-def _terminate_proc_group(proc: subprocess.Popen, sig: int) -> None:
+_FORCE_KILL_SIG: Optional[int] = getattr(signal, "SIGKILL", None)
+
+
+def _terminate_proc_group(
+    proc: subprocess.Popen,
+    sig: Optional[int],
+    force: bool = False,
+) -> None:
+    is_force = force or (_FORCE_KILL_SIG is not None and sig == _FORCE_KILL_SIG)
     try:
         import psutil
 
         parent = psutil.Process(proc.pid)
         for child in parent.children(recursive=True):
             try:
-                if sig == signal.SIGKILL:
+                if is_force:
                     child.kill()
                 else:
                     child.terminate()
@@ -46,16 +54,16 @@ def _terminate_proc_group(proc: subprocess.Popen, sig: int) -> None:
         pass
 
     try:
-        if hasattr(os, "killpg") and hasattr(os, "getpgid"):
+        if sig is not None and hasattr(os, "killpg") and hasattr(os, "getpgid"):
             os.killpg(os.getpgid(proc.pid), sig)
         else:
-            if sig == signal.SIGKILL:
+            if is_force:
                 proc.kill()
             else:
                 proc.terminate()
-    except (ProcessLookupError, PermissionError, AttributeError):
+    except (ProcessLookupError, PermissionError, AttributeError, OSError):
         try:
-            if sig == signal.SIGKILL:
+            if is_force:
                 proc.kill()
             else:
                 proc.terminate()
@@ -380,7 +388,7 @@ class GDriveTransferManager:
                     break
                 await asyncio.sleep(0.05)
             if proc.poll() is None:
-                _terminate_proc_group(proc, signal.SIGKILL)
+                _terminate_proc_group(proc, _FORCE_KILL_SIG, force=True)
                 try:
                     proc.wait(timeout=2)
                 except Exception:

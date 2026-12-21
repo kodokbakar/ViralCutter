@@ -1656,8 +1656,7 @@ describe('Phase 4 Frontend Tabs & Job Workflow Integration', () => {
         const remoteSelect = container.querySelector('[data-testid="rclone-remote-select"]') as HTMLSelectElement;
         expect(remoteSelect).toBeTruthy();
         await act(async () => {
-          remoteSelect.value = 'backup';
-          remoteSelect.dispatchEvent(new Event('change', { bubbles: true }));
+          setNativeValue(remoteSelect, 'backup');
         });
         expect(listMock).toHaveBeenCalledWith(expect.objectContaining({ mode: 'rclone', remote: 'backup' }));
 
