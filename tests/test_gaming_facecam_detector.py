@@ -279,6 +279,7 @@ def test_auto_detect_facecam_quadrant_synthetic_top_left(tmp_path):
     mock_cv2.data.haarcascades = "/dummy/cascades"
 
     with patch.dict(sys.modules, {"cv2": mock_cv2}), \
+         patch("scripts.gaming_facecam_detector._has_cuda_onnxruntime", return_value=False), \
          patch("os.path.exists", return_value=True):
         quadrant, box = auto_detect_facecam_quadrant(str(dummy_video))
 
@@ -314,6 +315,7 @@ def test_auto_detect_facecam_quadrant_synthetic_bottom_right(tmp_path):
     mock_cv2.data.haarcascades = "/dummy/cascades"
 
     with patch.dict(sys.modules, {"cv2": mock_cv2}), \
+         patch("scripts.gaming_facecam_detector._has_cuda_onnxruntime", return_value=False), \
          patch("os.path.exists", return_value=True):
         quadrant, box = auto_detect_facecam_quadrant(str(dummy_video))
 
@@ -348,6 +350,7 @@ def test_auto_detect_facecam_quadrant_no_faces_fallback(tmp_path):
     mock_cv2.data.haarcascades = "/dummy/cascades"
 
     with patch.dict(sys.modules, {"cv2": mock_cv2}), \
+         patch("scripts.gaming_facecam_detector._has_cuda_onnxruntime", return_value=False), \
          patch("os.path.exists", return_value=True):
         quadrant, box = auto_detect_facecam_quadrant(str(dummy_video))
 
@@ -429,6 +432,7 @@ def test_auto_detect_facecam_quadrant_min_votes(tmp_path):
     mock_cv2.data.haarcascades = "/dummy/cascades"
 
     with patch.dict(sys.modules, {"cv2": mock_cv2}), \
+         patch("scripts.gaming_facecam_detector._has_cuda_onnxruntime", return_value=False), \
          patch("os.path.exists", return_value=True):
         # min_votes=1 -> winner is top-left
         q1, b1 = auto_detect_facecam_quadrant(str(dummy_video), min_votes=1)
@@ -1598,3 +1602,195 @@ def test_compute_scratch_timeout_extra_bounds(max_ts, expected):
     from scripts.gaming_facecam_detector import _compute_scratch_timeout
 
     assert _compute_scratch_timeout(max_ts) == expected
+
+
+def test_has_cuda_onnxruntime_true_and_cached(monkeypatch):
+    import sys
+    from unittest.mock import MagicMock
+    import scripts.gaming_facecam_detector as gfd
+
+    monkeypatch.setattr(gfd, "_CACHED_CUDA_ORT", None)
+    mock_ort = MagicMock()
+    mock_ort.get_available_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    monkeypatch.setitem(sys.modules, "onnxruntime", mock_ort)
+
+    assert gfd._has_cuda_onnxruntime() is True
+    assert gfd._has_cuda_onnxruntime() is True
+    mock_ort.get_available_providers.assert_called_once()
+
+
+def test_has_cuda_onnxruntime_false_cpu_only_and_cached(monkeypatch):
+    import sys
+    from unittest.mock import MagicMock
+    import scripts.gaming_facecam_detector as gfd
+
+    monkeypatch.setattr(gfd, "_CACHED_CUDA_ORT", None)
+    mock_ort = MagicMock()
+    mock_ort.get_available_providers.return_value = ["CPUExecutionProvider"]
+    monkeypatch.setitem(sys.modules, "onnxruntime", mock_ort)
+
+    assert gfd._has_cuda_onnxruntime() is False
+    assert gfd._has_cuda_onnxruntime() is False
+    mock_ort.get_available_providers.assert_called_once()
+
+
+def test_has_cuda_onnxruntime_false_on_import_error_and_cached(monkeypatch):
+    import builtins
+    import sys
+    import scripts.gaming_facecam_detector as gfd
+
+    monkeypatch.setattr(gfd, "_CACHED_CUDA_ORT", None)
+    monkeypatch.delitem(sys.modules, "onnxruntime", raising=False)
+    real_import = builtins.__import__
+    attempts = {"count": 0}
+
+    def fake_import(name, *args, **kwargs):
+        if name == "onnxruntime":
+            attempts["count"] += 1
+            raise ImportError("onnxruntime missing")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+
+    assert gfd._has_cuda_onnxruntime() is False
+    assert gfd._has_cuda_onnxruntime() is False
+    assert attempts["count"] == 1
+
+
+def _make_mock_cv2_for_quadrant():
+    import numpy as np
+    from unittest.mock import MagicMock
+
+    mock_cv2 = MagicMock()
+    mock_cap = MagicMock()
+    mock_cap.isOpened.return_value = True
+    mock_cap.get.side_effect = lambda prop: {
+        mock_cv2.CAP_PROP_FRAME_WIDTH: 1000,
+        mock_cv2.CAP_PROP_FRAME_HEIGHT: 1000,
+        mock_cv2.CAP_PROP_FRAME_COUNT: 100,
+    }.get(prop, 0)
+    mock_cap.read.return_value = (True, np.zeros((1000, 1000, 3), dtype=np.uint8))
+    mock_cv2.VideoCapture.return_value = mock_cap
+
+    mock_cascade = MagicMock()
+    mock_cascade.detectMultiScale.return_value = [[50, 50, 100, 100]]
+    mock_cv2.CascadeClassifier.return_value = mock_cascade
+    mock_cv2.data.haarcascades = "/dummy/cascades"
+    return mock_cv2, mock_cascade
+
+
+def test_auto_detect_facecam_quadrant_cuda_insightface_first_skips_haar(tmp_path):
+    import sys
+    import types
+    from unittest.mock import patch, MagicMock
+
+    dummy_video = tmp_path / "cuda_primary.mp4"
+    dummy_video.write_text("fake video")
+    mock_cv2, mock_cascade = _make_mock_cv2_for_quadrant()
+
+    mock_face = MagicMock()
+    mock_face.bbox = [750.0, 50.0, 850.0, 150.0]  # top-right: cx=0.8, cy=0.1
+    mock_insight_app = MagicMock()
+    mock_insight_app.get.return_value = [mock_face]
+    mock_init = MagicMock(return_value=mock_insight_app)
+    fake_fdi = types.SimpleNamespace(init_insightface=mock_init)
+
+    with patch.dict(sys.modules, {"cv2": mock_cv2, "scripts.face_detection_insightface": fake_fdi}), \
+         patch("scripts.gaming_facecam_detector._has_cuda_onnxruntime", return_value=True), \
+         patch("os.path.exists", return_value=True):
+        quadrant, box = auto_detect_facecam_quadrant(str(dummy_video), sample_frames=3)
+
+    assert quadrant == "top-right"
+    assert box == FACECAM_QUADRANTS["top-right"]
+    mock_init.assert_called_once()
+    assert mock_insight_app.get.call_count == 3
+    assert not mock_cv2.CascadeClassifier.called
+    assert not mock_cascade.detectMultiScale.called
+
+
+def test_auto_detect_facecam_quadrant_cuda_fallback_to_haar_on_init_error(tmp_path):
+    import sys
+    import types
+    from unittest.mock import patch, MagicMock
+
+    dummy_video = tmp_path / "cuda_init_err.mp4"
+    dummy_video.write_text("fake video")
+    mock_cv2, mock_cascade = _make_mock_cv2_for_quadrant()
+
+    mock_init = MagicMock(side_effect=RuntimeError("ort cuda boom"))
+    fake_fdi = types.SimpleNamespace(init_insightface=mock_init)
+
+    with patch.dict(sys.modules, {"cv2": mock_cv2, "scripts.face_detection_insightface": fake_fdi}), \
+         patch("scripts.gaming_facecam_detector._has_cuda_onnxruntime", return_value=True), \
+         patch("os.path.exists", return_value=True):
+        quadrant, box = auto_detect_facecam_quadrant(str(dummy_video), sample_frames=2)
+
+    assert quadrant == "top-left"
+    assert box == FACECAM_QUADRANTS["top-left"]
+    mock_init.assert_called_once()
+    mock_cv2.CascadeClassifier.assert_called_once()
+    assert mock_cascade.detectMultiScale.call_count == 2
+
+
+def test_auto_detect_facecam_quadrant_cuda_fallback_to_haar_on_empty_detection(tmp_path):
+    import sys
+    import types
+    from unittest.mock import patch, MagicMock
+
+    dummy_video = tmp_path / "cuda_empty.mp4"
+    dummy_video.write_text("fake video")
+    mock_cv2, mock_cascade = _make_mock_cv2_for_quadrant()
+
+    mock_insight_app = MagicMock()
+    mock_insight_app.get.return_value = []
+    mock_init = MagicMock(return_value=mock_insight_app)
+    fake_fdi = types.SimpleNamespace(init_insightface=mock_init)
+
+    with patch.dict(sys.modules, {"cv2": mock_cv2, "scripts.face_detection_insightface": fake_fdi}), \
+         patch("scripts.gaming_facecam_detector._has_cuda_onnxruntime", return_value=True), \
+         patch("os.path.exists", return_value=True):
+        quadrant, box = auto_detect_facecam_quadrant(str(dummy_video), sample_frames=2)
+
+    assert quadrant == "top-left"
+    assert box == FACECAM_QUADRANTS["top-left"]
+    mock_init.assert_called_once()
+    assert mock_insight_app.get.call_count == 2
+    mock_cv2.CascadeClassifier.assert_called_once()
+    assert mock_cascade.detectMultiScale.call_count == 2
+
+
+def test_auto_detect_facecam_quadrant_cpu_haar_first_skips_insightface(tmp_path):
+    import sys
+    import types
+    from unittest.mock import patch, MagicMock
+
+    dummy_video = tmp_path / "cpu_primary.mp4"
+    dummy_video.write_text("fake video")
+    mock_cv2, mock_cascade = _make_mock_cv2_for_quadrant()
+
+    mock_init = MagicMock()
+    fake_fdi = types.SimpleNamespace(init_insightface=mock_init)
+
+    with patch.dict(sys.modules, {"cv2": mock_cv2, "scripts.face_detection_insightface": fake_fdi}), \
+         patch("scripts.gaming_facecam_detector._has_cuda_onnxruntime", return_value=False), \
+         patch("os.path.exists", return_value=True):
+        quadrant, box = auto_detect_facecam_quadrant(str(dummy_video), sample_frames=2)
+
+    assert quadrant == "top-left"
+    assert box == FACECAM_QUADRANTS["top-left"]
+    mock_cv2.CascadeClassifier.assert_called_once()
+    assert mock_cascade.detectMultiScale.call_count == 2
+    mock_init.assert_not_called()
+
+
+def test_auto_detect_facecam_box_forwards_sample_frames_and_min_votes():
+    from unittest.mock import patch
+
+    with patch(
+        "scripts.gaming_facecam_detector.auto_detect_facecam_quadrant",
+        return_value=("top-left", FACECAM_QUADRANTS["top-left"]),
+    ) as mock_quadrant:
+        result = auto_detect_facecam_box("video.mp4", sample_frames=3, min_votes=2)
+
+    assert result == FACECAM_QUADRANTS["top-left"]
+    mock_quadrant.assert_called_once_with("video.mp4", sample_frames=3, min_votes=2)
