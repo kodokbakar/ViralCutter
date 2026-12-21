@@ -215,7 +215,8 @@ def test_build_gaming_split_all_layouts_and_killfeed():
         layout="blurred_bg"
     )
     assert "[stacked_v]" in f_blurred
-    assert "boxblur=20:5" in f_blurred
+    assert "scale=270:480:flags=bilinear,boxblur=5:2,scale=1080:1920:flags=bilinear" in f_blurred
+    assert "boxblur=20:5" not in f_blurred
 
     # 5. with killfeed overlay
     f_kf = build_gaming_split_filter(
@@ -480,3 +481,87 @@ def test_single_pass_gating_conditions():
     # Enabled HTML b-roll -> must fallback to two-pass
     assert can_single_pass("disabled", True) is False
     assert can_single_pass("image", True) is False
+
+
+@pytest.mark.parametrize("layout", ["split_30_70", "split_40_60", "floating_pip", "blurred_bg"])
+@pytest.mark.parametrize("killfeed_box", [None, "0.70,0.05,0.26,0.13"])
+@pytest.mark.parametrize("has_sub", [False, True])
+@pytest.mark.parametrize("use_cuda", [False, True])
+def test_build_gaming_split_filter_matrix(layout, killfeed_box, has_sub, use_cuda, tmp_path):
+    sub_path = None
+    if has_sub:
+        sub_file = tmp_path / "matrix.ass"
+        sub_file.write_text("[Script Info]\n")
+        sub_path = str(sub_file)
+
+    filt = build_gaming_split_filter(
+        facecam_box="0.68,0.05,0.28,0.15",
+        gameplay_box="0.25,0.0,0.50,0.62",
+        src_w=1920,
+        src_h=1080,
+        layout=layout,
+        killfeed_box=killfeed_box,
+        subtitle_ass_path=sub_path,
+        use_cuda=use_cuda,
+    )
+
+    if has_sub:
+        assert ";[stacked_v]subtitles=filename=" in filt
+        assert filt.endswith("[v_out]")
+    else:
+        assert "subtitles=" not in filt
+        assert filt.endswith("[stacked_v]")
+
+    if use_cuda:
+        assert "format=nv12,hwupload_cuda" in filt
+        assert "hwdownload,format=nv12" in filt
+        assert "scale_cuda=" in filt
+        assert "interp_algo=" in filt
+        # scale_cuda must never receive flags=
+        import re
+        for m in re.finditer(r"scale_cuda=[^;,\[]+", filt):
+            assert "flags=" not in m.group(0)
+            assert "interp_algo=" in m.group(0)
+        if layout == "blurred_bg":
+            assert "scale=270:480:flags=bilinear,boxblur=5:2,format=nv12,hwupload_cuda,scale_cuda=1080:1920:interp_algo=bilinear[bg_blur]" in filt
+            assert "boxblur=20:5" not in filt
+        if killfeed_box:
+            if layout in ("floating_pip", "blurred_bg"):
+                _, _, kf_w, _ = to_pixel_box(killfeed_box, 1920, 1080)
+                expected_x = max(0, 1080 - kf_w - 20)
+                assert f"overlay_cuda=x={expected_x}:y=20,hwdownload,format=nv12[stacked_v]" in filt
+                assert "overlay_cuda=x=W-w-20" not in filt
+            else:
+                assert "overlay=x=W-w-20:y=20[stacked_v]" in filt
+        if layout in ("floating_pip", "blurred_bg"):
+            assert "overlay_cuda=" in filt
+            if not killfeed_box:
+                assert ",hwdownload,format=nv12[stacked_v]" in filt
+        else:
+            assert "vstack=inputs=2" in filt
+            assert "overlay_cuda=" not in filt
+    else:
+        assert "hwupload_cuda" not in filt
+        assert "hwdownload" not in filt
+        assert "scale_cuda" not in filt
+        assert "overlay_cuda" not in filt
+        if layout == "blurred_bg":
+            assert "scale=270:480:flags=bilinear,boxblur=5:2,scale=1080:1920:flags=bilinear" in filt
+            assert "boxblur=20:5" not in filt
+        if killfeed_box:
+            assert "overlay=x=W-w-20:y=20[stacked_v]" in filt
+
+
+def test_build_gaming_split_filter_cuda_unsupported_scale_flags_falls_back_bicubic():
+    filt = build_gaming_split_filter(
+        facecam_box="0.68,0.05,0.28,0.15",
+        gameplay_box="0.25,0.0,0.50,0.62",
+        src_w=1920,
+        src_h=1080,
+        scale_flags="unsupported",
+        layout="floating_pip",
+        use_cuda=True,
+    )
+    assert "scale_cuda=1080:1920:interp_algo=bicubic" in filt
+    assert "scale_cuda=360:270:interp_algo=bicubic" in filt
+    assert "interp_algo=unsupported" not in filt

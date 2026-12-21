@@ -1172,3 +1172,284 @@ def test_nvenc_session_limit_waits_for_active_thread_no_deadlock(tmp_path, monke
     assert max_retry_active == 1
     assert gaming_split._NVENC_FORCE_SERIAL is True
     assert gaming_split._NVENC_ACTIVE == 0
+
+
+# ---------------------------------------------------------------------------
+# CUDA filter probe & fallback tests (Issue #36)
+# ---------------------------------------------------------------------------
+
+_SAMPLE_CUDA_FILTERS_OUT = (
+    "Filters:\n"
+    "  T = Timeline support\n"
+    "  ... hwdownload        V->V       Download a hardware frame to a normal frame\n"
+    "  ... hwupload_cuda     V->V       Upload a system memory frame to a CUDA device.\n"
+    "  ... overlay_cuda      VV->V      Overlay one video on top of another using CUDA\n"
+    "  ... scale_cuda        V->V       GPU accelerated video resizer\n"
+)
+
+
+def test_get_cuda_filters_success():
+    with patch("scripts.gaming_split._CACHED_CUDA_FILTERS", None), \
+         patch("subprocess.run") as mock_run:
+        mock_filters = MagicMock(stdout=_SAMPLE_CUDA_FILTERS_OUT)
+        mock_probe = MagicMock(returncode=0)
+        mock_run.side_effect = [mock_filters, mock_probe]
+
+        filters = gaming_split.get_cuda_filters()
+        assert filters == gaming_split._REQUIRED_CUDA_FILTERS
+        assert gaming_split._CACHED_CUDA_FILTERS == gaming_split._REQUIRED_CUDA_FILTERS
+        probe_cmd = mock_run.call_args_list[1].args[0]
+        assert "-init_hw_device" in probe_cmd
+        assert probe_cmd[probe_cmd.index("-init_hw_device") + 1] == "cuda"
+        assert "-vf" in probe_cmd
+        assert "scale_cuda=32:32:interp_algo=bilinear" in probe_cmd[probe_cmd.index("-vf") + 1]
+
+
+def test_get_cuda_filters_caches_result():
+    with patch("scripts.gaming_split._CACHED_CUDA_FILTERS", None), \
+         patch("subprocess.run") as mock_run:
+        mock_filters = MagicMock(stdout=_SAMPLE_CUDA_FILTERS_OUT)
+        mock_probe = MagicMock(returncode=0)
+        mock_run.side_effect = [mock_filters, mock_probe]
+
+        f1 = gaming_split.get_cuda_filters()
+        f2 = gaming_split.get_cuda_filters()
+        assert f1 == f2 == gaming_split._REQUIRED_CUDA_FILTERS
+        assert mock_run.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "side_effect,expected_calls",
+    [
+        (
+            [MagicMock(stdout="Filters:\n ... scale_cuda V->V\n ... overlay_cuda VV->V\n ... hwupload_cuda V->V\n")],
+            1,
+        ),
+        (
+            [MagicMock(stdout=(
+                "Filters:\n"
+                " ... scale_cuda_fake V->V\n"
+                " ... overlay_cuda VV->V\n"
+                " ... hwupload_cuda V->V\n"
+                " ... hwdownload V->V\n"
+            ))],
+            1,
+        ),
+        (
+            [
+                MagicMock(stdout=_SAMPLE_CUDA_FILTERS_OUT),
+                subprocess.CalledProcessError(1, ["ffmpeg"]),
+            ],
+            2,
+        ),
+        (FileNotFoundError("ffmpeg not found"), 1),
+        (subprocess.TimeoutExpired(["ffmpeg"], 10), 1),
+    ],
+)
+def test_get_cuda_filters_absent_or_probe_failure(side_effect, expected_calls):
+    with patch("scripts.gaming_split._CACHED_CUDA_FILTERS", None), \
+         patch("subprocess.run", side_effect=side_effect) as mock_run:
+        assert gaming_split.get_cuda_filters() == ()
+        assert gaming_split._CACHED_CUDA_FILTERS == ()
+        assert mock_run.call_count == expected_calls
+
+
+@pytest.mark.parametrize("with_subs", [False, True])
+def test_render_gaming_split_clip_uses_cuda_filters_when_available(tmp_path, with_subs):
+    in_video = tmp_path / "in.mp4"
+    in_video.write_text("fake video")
+    out_video = tmp_path / "out.mp4"
+    sub_path = None
+    if with_subs:
+        sub_file = tmp_path / "subs.ass"
+        sub_file.write_text("subs")
+        sub_path = str(sub_file)
+
+    commands_executed = []
+
+    def fake_run(cmd, *args, **kwargs):
+        commands_executed.append(list(cmd))
+        return MagicMock(returncode=0)
+
+    cached_enc = ("h264_nvenc", "p4", ["-rc", "vbr", "-cq", "23", "-b:v", "0"])
+    with patch("scripts.gaming_split._CACHED_HWACCEL", ("-hwaccel", "cuda")), \
+         patch("scripts.gaming_split._CACHED_CUDA_FILTERS", gaming_split._REQUIRED_CUDA_FILTERS), \
+         patch("scripts.gaming_split._CACHED_ENCODER", cached_enc), \
+         patch("scripts.gaming_split.probe_video_dimensions", return_value=(1920, 1080)), \
+         patch("subprocess.run", side_effect=fake_run):
+
+        res = gaming_split.render_gaming_split_clip(
+            str(in_video),
+            str(out_video),
+            layout="blurred_bg",
+            killfeed_box="0.70,0.05,0.26,0.13",
+            subtitle_ass_path=sub_path,
+        )
+
+        assert res == str(out_video)
+        assert res.subtitles_burned is with_subs
+        assert len(commands_executed) == 1
+        cmd = commands_executed[0]
+        assert cmd[:5] == ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+        assert cmd.index("-hwaccel") + 1 == cmd.index("cuda") < cmd.index("-i")
+        filt = cmd[cmd.index("-filter_complex") + 1]
+        assert "hwupload_cuda" in filt
+        assert "scale_cuda=" in filt
+        assert "overlay_cuda=" in filt
+        assert "hwdownload,format=nv12[stacked_v]" in filt
+        if with_subs:
+            assert ";[stacked_v]subtitles=filename=" in filt
+            assert cmd[cmd.index("-map") + 1] == "[v_out]"
+        else:
+            assert "subtitles=" not in filt
+            assert cmd[cmd.index("-map") + 1] == "[stacked_v]"
+        assert cmd[cmd.index("-c:v") + 1] == "h264_nvenc"
+        assert cmd[cmd.index("-c:a") + 1] == "copy"
+
+
+def test_render_gaming_split_clip_skips_cuda_filters_when_hwaccel_empty(tmp_path):
+    in_video = tmp_path / "in.mp4"
+    in_video.write_text("fake video")
+    out_video = tmp_path / "out.mp4"
+
+    commands_executed = []
+
+    def fake_run(cmd, *args, **kwargs):
+        commands_executed.append(list(cmd))
+        return MagicMock(returncode=0)
+
+    with patch("scripts.gaming_split._CACHED_HWACCEL", ()), \
+         patch("scripts.gaming_split._CACHED_CUDA_FILTERS", gaming_split._REQUIRED_CUDA_FILTERS), \
+         patch("scripts.gaming_split._CACHED_ENCODER", ("h264_nvenc", "p4", ["-rc", "vbr", "-cq", "23", "-b:v", "0"])), \
+         patch("scripts.gaming_split.probe_video_dimensions", return_value=(1920, 1080)), \
+         patch("subprocess.run", side_effect=fake_run):
+
+        res = gaming_split.render_gaming_split_clip(str(in_video), str(out_video), layout="floating_pip")
+        assert res == str(out_video)
+        assert len(commands_executed) == 1
+        cmd = commands_executed[0]
+        assert "-hwaccel" not in cmd
+        filt = cmd[cmd.index("-filter_complex") + 1]
+        assert "hwupload_cuda" not in filt
+        assert "scale_cuda" not in filt
+
+
+def test_render_gaming_split_clip_cuda_subs_fail_falls_back_cpu_subs_keeps_caches(tmp_path):
+    in_video = tmp_path / "in.mp4"
+    in_video.write_text("fake video")
+    out_video = tmp_path / "out.mp4"
+    sub_file = tmp_path / "subs.ass"
+    sub_file.write_text("subs")
+
+    commands_executed = []
+
+    def fake_run(cmd, *args, **kwargs):
+        commands_executed.append(list(cmd))
+        filt = cmd[cmd.index("-filter_complex") + 1]
+        if "hwupload_cuda" in filt:
+            raise subprocess.CalledProcessError(1, cmd, stderr="CUDA filter error")
+        return MagicMock(returncode=0)
+
+    cached_enc = ("h264_nvenc", "p4", ["-rc", "vbr", "-cq", "23", "-b:v", "0"])
+    with patch("scripts.gaming_split._CACHED_HWACCEL", ("-hwaccel", "cuda")), \
+         patch("scripts.gaming_split._CACHED_CUDA_FILTERS", gaming_split._REQUIRED_CUDA_FILTERS), \
+         patch("scripts.gaming_split._CACHED_ENCODER", cached_enc), \
+         patch("scripts.gaming_split.probe_video_dimensions", return_value=(1920, 1080)), \
+         patch("subprocess.run", side_effect=fake_run):
+
+        res = gaming_split.render_gaming_split_clip(
+            str(in_video),
+            str(out_video),
+            layout="floating_pip",
+            subtitle_ass_path=str(sub_file),
+        )
+        assert res == str(out_video)
+        assert res.subtitles_burned is True
+        assert len(commands_executed) == 2
+        assert "hwupload_cuda" in commands_executed[0][commands_executed[0].index("-filter_complex") + 1]
+        assert "subtitles=" in commands_executed[0][commands_executed[0].index("-filter_complex") + 1]
+        assert "hwupload_cuda" not in commands_executed[1][commands_executed[1].index("-filter_complex") + 1]
+        assert "subtitles=" in commands_executed[1][commands_executed[1].index("-filter_complex") + 1]
+        assert commands_executed[1][:5] == ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+        assert gaming_split._CACHED_HWACCEL == ("-hwaccel", "cuda")
+        assert gaming_split._CACHED_CUDA_FILTERS == gaming_split._REQUIRED_CUDA_FILTERS
+        assert gaming_split._CACHED_ENCODER == cached_enc
+
+
+def test_render_gaming_split_clip_cuda_no_sub_fail_falls_back_cpu_keeps_caches(tmp_path):
+    in_video = tmp_path / "in.mp4"
+    in_video.write_text("fake video")
+    out_video = tmp_path / "out.mp4"
+
+    commands_executed = []
+
+    def fake_run(cmd, *args, **kwargs):
+        commands_executed.append(list(cmd))
+        filt = cmd[cmd.index("-filter_complex") + 1]
+        if "hwupload_cuda" in filt:
+            raise subprocess.CalledProcessError(1, cmd, stderr="CUDA filter error")
+        return MagicMock(returncode=0)
+
+    cached_enc = ("h264_nvenc", "p4", ["-rc", "vbr", "-cq", "23", "-b:v", "0"])
+    with patch("scripts.gaming_split._CACHED_HWACCEL", ("-hwaccel", "cuda")), \
+         patch("scripts.gaming_split._CACHED_CUDA_FILTERS", gaming_split._REQUIRED_CUDA_FILTERS), \
+         patch("scripts.gaming_split._CACHED_ENCODER", cached_enc), \
+         patch("scripts.gaming_split.probe_video_dimensions", return_value=(1920, 1080)), \
+         patch("subprocess.run", side_effect=fake_run):
+
+        res = gaming_split.render_gaming_split_clip(
+            str(in_video),
+            str(out_video),
+            layout="blurred_bg",
+        )
+        assert res == str(out_video)
+        assert res.subtitles_burned is False
+        assert len(commands_executed) == 2
+        assert "hwupload_cuda" in commands_executed[0][commands_executed[0].index("-filter_complex") + 1]
+        assert "hwupload_cuda" not in commands_executed[1][commands_executed[1].index("-filter_complex") + 1]
+        assert "scale=270:480:flags=bilinear,boxblur=5:2,scale=1080:1920:flags=bilinear" in commands_executed[1][commands_executed[1].index("-filter_complex") + 1]
+        assert gaming_split._CACHED_HWACCEL == ("-hwaccel", "cuda")
+        assert gaming_split._CACHED_CUDA_FILTERS == gaming_split._REQUIRED_CUDA_FILTERS
+        assert gaming_split._CACHED_ENCODER == cached_enc
+
+
+def test_render_gaming_split_clip_both_subs_fail_falls_back_cuda_no_sub(tmp_path):
+    in_video = tmp_path / "in.mp4"
+    in_video.write_text("fake video")
+    out_video = tmp_path / "out.mp4"
+    sub_file = tmp_path / "subs.ass"
+    sub_file.write_text("subs")
+
+    commands_executed = []
+
+    def fake_run(cmd, *args, **kwargs):
+        commands_executed.append(list(cmd))
+        if "[v_out]" in cmd:
+            raise subprocess.CalledProcessError(1, cmd, stderr="subtitle filter error")
+        return MagicMock(returncode=0)
+
+    cached_enc = ("h264_nvenc", "p4", ["-rc", "vbr", "-cq", "23", "-b:v", "0"])
+    with patch("scripts.gaming_split._CACHED_HWACCEL", ("-hwaccel", "cuda")), \
+         patch("scripts.gaming_split._CACHED_CUDA_FILTERS", gaming_split._REQUIRED_CUDA_FILTERS), \
+         patch("scripts.gaming_split._CACHED_ENCODER", cached_enc), \
+         patch("scripts.gaming_split.probe_video_dimensions", return_value=(1920, 1080)), \
+         patch("subprocess.run", side_effect=fake_run):
+
+        res = gaming_split.render_gaming_split_clip(
+            str(in_video),
+            str(out_video),
+            layout="floating_pip",
+            subtitle_ass_path=str(sub_file),
+        )
+        assert res == str(out_video)
+        assert res.subtitles_burned is False
+        # 1a: CUDA+subs fails, 1b: CPU+subs exhausts fallbacks (no NVENC error -> cache preserved), 2a: CUDA+no-sub succeeds
+        assert "hwupload_cuda" in commands_executed[0][commands_executed[0].index("-filter_complex") + 1]
+        assert "[v_out]" in commands_executed[0]
+        assert "hwupload_cuda" not in commands_executed[-2][commands_executed[-2].index("-filter_complex") + 1]
+        assert "[v_out]" in commands_executed[-2]
+        assert "hwupload_cuda" in commands_executed[-1][commands_executed[-1].index("-filter_complex") + 1]
+        assert "[stacked_v]" in commands_executed[-1]
+        assert gaming_split._CACHED_HWACCEL == ("-hwaccel", "cuda")
+        assert gaming_split._CACHED_CUDA_FILTERS == gaming_split._REQUIRED_CUDA_FILTERS
+        assert gaming_split._CACHED_ENCODER == cached_enc

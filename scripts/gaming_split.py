@@ -96,6 +96,9 @@ def _is_audio_error(stderr) -> bool:
 
 _CACHED_ENCODER = ("libx264", "ultrafast", ["-crf", "18"]) if "pytest" in sys.modules else None
 _CACHED_HWACCEL: Optional[Tuple[str, ...]] = () if "pytest" in sys.modules else None
+_REQUIRED_CUDA_FILTERS = ("scale_cuda", "overlay_cuda", "hwupload_cuda", "hwdownload")
+_CUDA_INTERP_ALGOS = ("nearest", "bilinear", "bicubic", "lanczos")
+_CACHED_CUDA_FILTERS: Optional[Tuple[str, ...]] = () if "pytest" in sys.modules else None
 
 def get_best_hwaccel() -> List[str]:
     """
@@ -131,6 +134,47 @@ def get_best_hwaccel() -> List[str]:
         pass
     _CACHED_HWACCEL = ()
     return []
+
+def get_cuda_filters() -> Tuple[str, ...]:
+    """
+    Detects whether required CUDA video filters are listed and runtime-usable via FFmpeg.
+    Returns _REQUIRED_CUDA_FILTERS if available, else ().
+    """
+    global _CACHED_CUDA_FILTERS
+    if _CACHED_CUDA_FILTERS is not None:
+        return _CACHED_CUDA_FILTERS
+
+    try:
+        res = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-filters"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        available = set()
+        for line in (res.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                available.add(parts[1])
+        if all(f in available for f in _REQUIRED_CUDA_FILTERS):
+            subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-v", "error",
+                    "-init_hw_device", "cuda",
+                    "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.1",
+                    "-vf", "format=nv12,hwupload_cuda,scale_cuda=32:32:interp_algo=bilinear,hwdownload,format=nv12",
+                    "-frames:v", "1", "-f", "null", "-",
+                ],
+                capture_output=True,
+                check=True,
+                timeout=10,
+            )
+            _CACHED_CUDA_FILTERS = _REQUIRED_CUDA_FILTERS
+            return _CACHED_CUDA_FILTERS
+    except Exception:
+        pass
+    _CACHED_CUDA_FILTERS = ()
+    return ()
 
 def get_best_encoder() -> Tuple[str, str, List[str]]:
     """
@@ -278,6 +322,7 @@ def build_gaming_split_filter(
     layout: str = "split_30_70",
     killfeed_box: Optional[str] = None,
     subtitle_ass_path: Optional[str] = None,
+    use_cuda: bool = False,
 ) -> str:
     """
     Generates FFmpeg filter_complex string for gaming layouts:
@@ -295,57 +340,101 @@ def build_gaming_split_filter(
     if layout not in VALID_GAMING_LAYOUTS:
         layout = "split_30_70"
 
+    cuda_interp = scale_flags if scale_flags in _CUDA_INTERP_ALGOS else "bicubic"
+
     cam_x, cam_y, cam_w, cam_h = to_pixel_box(facecam_box, src_w, src_h)
     game_x, game_y, game_w, game_h = to_pixel_box(gameplay_box, src_w, src_h)
 
     has_kf = bool(killfeed_box and str(killfeed_box).strip() and str(killfeed_box).strip().lower() != "none")
     base_pad = "[base_v]" if has_kf else "[stacked_v]"
+    end_cuda = "[base_v]" if has_kf else ",hwdownload,format=nv12[stacked_v]"
 
     if layout == "split_40_60":
         split_n = 3 if has_kf else 2
         splits = f"[0:v]split={split_n}[raw_cam][raw_game]" + ("[raw_kf];" if has_kf else ";")
-        filt = (
-            f"{splits}"
-            f"[raw_cam]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},scale=1080:768:flags={scale_flags}[cam_top];"
-            f"[raw_game]crop={game_w}:{game_h}:{game_x}:{game_y},scale=1080:1152:flags={scale_flags}[game_bottom];"
-            f"[cam_top][game_bottom]vstack=inputs=2{base_pad}"
-        )
+        if use_cuda:
+            filt = (
+                f"{splits}"
+                f"[raw_cam]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},format=nv12,hwupload_cuda,scale_cuda=1080:768:interp_algo={cuda_interp},hwdownload,format=nv12[cam_top];"
+                f"[raw_game]crop={game_w}:{game_h}:{game_x}:{game_y},format=nv12,hwupload_cuda,scale_cuda=1080:1152:interp_algo={cuda_interp},hwdownload,format=nv12[game_bottom];"
+                f"[cam_top][game_bottom]vstack=inputs=2{base_pad}"
+            )
+        else:
+            filt = (
+                f"{splits}"
+                f"[raw_cam]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},scale=1080:768:flags={scale_flags}[cam_top];"
+                f"[raw_game]crop={game_w}:{game_h}:{game_x}:{game_y},scale=1080:1152:flags={scale_flags}[game_bottom];"
+                f"[cam_top][game_bottom]vstack=inputs=2{base_pad}"
+            )
     elif layout == "floating_pip":
         split_n = 3 if has_kf else 2
         splits = f"[0:v]split={split_n}[raw_cam][raw_game]" + ("[raw_kf];" if has_kf else ";")
-        filt = (
-            f"{splits}"
-            f"[raw_game]crop={game_w}:{game_h}:{game_x}:{game_y},scale=1080:1920:flags={scale_flags}[game_bg];"
-            f"[raw_cam]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},scale=360:270:flags={scale_flags}[cam_pip];"
-            f"[game_bg][cam_pip]overlay=x=40:y=60{base_pad}"
-        )
+        if use_cuda:
+            filt = (
+                f"{splits}"
+                f"[raw_game]crop={game_w}:{game_h}:{game_x}:{game_y},format=nv12,hwupload_cuda,scale_cuda=1080:1920:interp_algo={cuda_interp}[game_bg];"
+                f"[raw_cam]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},format=nv12,hwupload_cuda,scale_cuda=360:270:interp_algo={cuda_interp}[cam_pip];"
+                f"[game_bg][cam_pip]overlay_cuda=x=40:y=60{end_cuda}"
+            )
+        else:
+            filt = (
+                f"{splits}"
+                f"[raw_game]crop={game_w}:{game_h}:{game_x}:{game_y},scale=1080:1920:flags={scale_flags}[game_bg];"
+                f"[raw_cam]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},scale=360:270:flags={scale_flags}[cam_pip];"
+                f"[game_bg][cam_pip]overlay=x=40:y=60{base_pad}"
+            )
     elif layout == "blurred_bg":
         split_n = 4 if has_kf else 3
         splits = f"[0:v]split={split_n}[raw_bg][raw_cam][raw_game]" + ("[raw_kf];" if has_kf else ";")
-        filt = (
-            f"{splits}"
-            f"[raw_bg]crop={game_w}:{game_h}:{game_x}:{game_y},scale=1080:1920:flags={scale_flags},boxblur=20:5[bg_blur];"
-            f"[raw_cam]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},scale=1080:576:flags={scale_flags}[cam_top];"
-            f"[raw_game]crop={game_w}:{game_h}:{game_x}:{game_y},scale=1080:608:flags={scale_flags}[game_mid];"
-            f"[bg_blur][cam_top]overlay=x=0:y=0[bg_cam];"
-            f"[bg_cam][game_mid]overlay=x=0:y=620{base_pad}"
-        )
+        if use_cuda:
+            filt = (
+                f"{splits}"
+                f"[raw_bg]crop={game_w}:{game_h}:{game_x}:{game_y},scale=270:480:flags=bilinear,boxblur=5:2,format=nv12,hwupload_cuda,scale_cuda=1080:1920:interp_algo=bilinear[bg_blur];"
+                f"[raw_cam]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},format=nv12,hwupload_cuda,scale_cuda=1080:576:interp_algo={cuda_interp}[cam_top];"
+                f"[raw_game]crop={game_w}:{game_h}:{game_x}:{game_y},format=nv12,hwupload_cuda,scale_cuda=1080:608:interp_algo={cuda_interp}[game_mid];"
+                f"[bg_blur][cam_top]overlay_cuda=x=0:y=0[bg_cam];"
+                f"[bg_cam][game_mid]overlay_cuda=x=0:y=620{end_cuda}"
+            )
+        else:
+            filt = (
+                f"{splits}"
+                f"[raw_bg]crop={game_w}:{game_h}:{game_x}:{game_y},scale=270:480:flags=bilinear,boxblur=5:2,scale=1080:1920:flags=bilinear[bg_blur];"
+                f"[raw_cam]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},scale=1080:576:flags={scale_flags}[cam_top];"
+                f"[raw_game]crop={game_w}:{game_h}:{game_x}:{game_y},scale=1080:608:flags={scale_flags}[game_mid];"
+                f"[bg_blur][cam_top]overlay=x=0:y=0[bg_cam];"
+                f"[bg_cam][game_mid]overlay=x=0:y=620{base_pad}"
+            )
     else:  # split_30_70 (default)
         split_n = 3 if has_kf else 2
         splits = f"[0:v]split={split_n}[raw_cam][raw_game]" + ("[raw_kf];" if has_kf else ";")
-        filt = (
-            f"{splits}"
-            f"[raw_cam]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},scale=1080:576:flags={scale_flags}[cam_top];"
-            f"[raw_game]crop={game_w}:{game_h}:{game_x}:{game_y},scale=1080:1344:flags={scale_flags}[game_bottom];"
-            f"[cam_top][game_bottom]vstack=inputs=2{base_pad}"
-        )
+        if use_cuda:
+            filt = (
+                f"{splits}"
+                f"[raw_cam]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},format=nv12,hwupload_cuda,scale_cuda=1080:576:interp_algo={cuda_interp},hwdownload,format=nv12[cam_top];"
+                f"[raw_game]crop={game_w}:{game_h}:{game_x}:{game_y},format=nv12,hwupload_cuda,scale_cuda=1080:1344:interp_algo={cuda_interp},hwdownload,format=nv12[game_bottom];"
+                f"[cam_top][game_bottom]vstack=inputs=2{base_pad}"
+            )
+        else:
+            filt = (
+                f"{splits}"
+                f"[raw_cam]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},scale=1080:576:flags={scale_flags}[cam_top];"
+                f"[raw_game]crop={game_w}:{game_h}:{game_x}:{game_y},scale=1080:1344:flags={scale_flags}[game_bottom];"
+                f"[cam_top][game_bottom]vstack=inputs=2{base_pad}"
+            )
 
     if has_kf:
         kf_x, kf_y, kf_w, kf_h = to_pixel_box(str(killfeed_box), src_w, src_h)
-        filt += (
-            f";[raw_kf]crop={kf_w}:{kf_h}:{kf_x}:{kf_y},drawbox=t=2:c=white@0.6[kf_boxed];"
-            f"[base_v][kf_boxed]overlay=x=W-w-20:y=20[stacked_v]"
-        )
+        if use_cuda and layout in ("floating_pip", "blurred_bg"):
+            kf_out_x = max(0, 1080 - kf_w - 20)
+            filt += (
+                f";[raw_kf]crop={kf_w}:{kf_h}:{kf_x}:{kf_y},drawbox=t=2:c=white@0.6,format=nv12,hwupload_cuda[kf_boxed];"
+                f"[base_v][kf_boxed]overlay_cuda=x={kf_out_x}:y=20,hwdownload,format=nv12[stacked_v]"
+            )
+        else:
+            filt += (
+                f";[raw_kf]crop={kf_w}:{kf_h}:{kf_x}:{kf_y},drawbox=t=2:c=white@0.6[kf_boxed];"
+                f"[base_v][kf_boxed]overlay=x=W-w-20:y=20[stacked_v]"
+            )
 
     if subtitle_ass_path:
         escaped_ass = escape_filter_path(subtitle_ass_path)
@@ -493,32 +582,59 @@ def render_gaming_split_clip(
     src_w, src_h = probe_video_dimensions(input_path)
 
     hwaccel_args = get_best_hwaccel()
+    use_cuda_filters = bool(hwaccel_args) and bool(get_cuda_filters())
+
+    def _build_cmd(filter_str: str, map_pad: str, hw_args, c, p, extra, a_codec):
+        return [
+            "ffmpeg", "-y",
+            "-hide_banner", "-loglevel", "error",
+            *hw_args,
+            "-i", input_path,
+            "-filter_complex", filter_str,
+            "-map", map_pad,
+            "-map", "0:a?",
+            "-c:v", c,
+            "-preset", p,
+            *extra,
+            "-pix_fmt", "yuv420p",
+            "-c:a", a_codec,
+            output_path
+        ]
+
+    def _render_once_cuda(filter_str: str, map_pad: str):
+        codec, preset, extra_args = get_best_encoder()
+        cmd = _build_cmd(filter_str, map_pad, hwaccel_args, codec, preset, extra_args, "copy")
+        _run_ffmpeg_cmd(cmd, use_nvenc_slot=(codec == "h264_nvenc"))
 
     def _execute_ffmpeg(filter_str: str, map_pad: str):
         codec, preset, extra_args = get_best_encoder()
-
-        def _build_cmd(hw_args, c, p, extra, a_codec):
-            return [
-                "ffmpeg", "-y",
-                "-hide_banner", "-loglevel", "error",
-                *hw_args,
-                "-i", input_path,
-                "-filter_complex", filter_str,
-                "-map", map_pad,
-                "-map", "0:a?",
-                "-c:v", c,
-                "-preset", p,
-                *extra,
-                "-pix_fmt", "yuv420p",
-                "-c:a", a_codec,
-                output_path
-            ]
-
-        _run_ffmpeg_with_fallbacks(_build_cmd, hwaccel_args, codec, preset, extra_args)
+        _run_ffmpeg_with_fallbacks(
+            lambda hw_args, c, p, extra, a_codec: _build_cmd(filter_str, map_pad, hw_args, c, p, extra, a_codec),
+            hwaccel_args,
+            codec,
+            preset,
+            extra_args,
+        )
 
     if subtitle_ass_path and os.path.exists(subtitle_ass_path):
+        if use_cuda_filters:
+            try:
+                filt_sub_cuda = build_gaming_split_filter(
+                    facecam_box=facecam_box,
+                    gameplay_box=gameplay_box,
+                    src_w=src_w,
+                    src_h=src_h,
+                    layout=layout,
+                    killfeed_box=killfeed_box,
+                    subtitle_ass_path=subtitle_ass_path,
+                    use_cuda=True,
+                )
+                _render_once_cuda(filt_sub_cuda, "[v_out]")
+                return RenderResult(output_path, subtitles_burned=True)
+            except subprocess.CalledProcessError:
+                pass
         try:
-            filt_sub = build_gaming_split_filter(
+            filt_sub_cpu = build_gaming_split_filter(
                 facecam_box=facecam_box,
                 gameplay_box=gameplay_box,
                 src_w=src_w,
@@ -526,13 +642,31 @@ def render_gaming_split_clip(
                 layout=layout,
                 killfeed_box=killfeed_box,
                 subtitle_ass_path=subtitle_ass_path,
+                use_cuda=False,
             )
-            _execute_ffmpeg(filt_sub, "[v_out]")
+            _execute_ffmpeg(filt_sub_cpu, "[v_out]")
             return RenderResult(output_path, subtitles_burned=True)
         except Exception:
             pass
 
-    filt_no_sub = build_gaming_split_filter(
+    if use_cuda_filters:
+        try:
+            filt_no_sub_cuda = build_gaming_split_filter(
+                facecam_box=facecam_box,
+                gameplay_box=gameplay_box,
+                src_w=src_w,
+                src_h=src_h,
+                layout=layout,
+                killfeed_box=killfeed_box,
+                subtitle_ass_path=None,
+                use_cuda=True,
+            )
+            _render_once_cuda(filt_no_sub_cuda, "[stacked_v]")
+            return RenderResult(output_path, subtitles_burned=False)
+        except subprocess.CalledProcessError:
+            pass
+
+    filt_no_sub_cpu = build_gaming_split_filter(
         facecam_box=facecam_box,
         gameplay_box=gameplay_box,
         src_w=src_w,
@@ -540,8 +674,9 @@ def render_gaming_split_clip(
         layout=layout,
         killfeed_box=killfeed_box,
         subtitle_ass_path=None,
+        use_cuda=False,
     )
-    _execute_ffmpeg(filt_no_sub, "[stacked_v]")
+    _execute_ffmpeg(filt_no_sub_cpu, "[stacked_v]")
     return RenderResult(output_path, subtitles_burned=False)
 
 def build_manual_crop_filter(
