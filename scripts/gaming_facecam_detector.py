@@ -37,6 +37,23 @@ def is_remote_or_fuse_path(video_path: Optional[str]) -> bool:
     return False
 
 
+def _compute_scratch_timeout(max_timestamp: Optional[float]) -> int:
+    """
+    Computes a bounded FFmpeg scratch-extraction timeout (seconds) from max_timestamp.
+    """
+    if max_timestamp is not None and max_timestamp >= 0:
+        return min(600, max(120, int(round(60.0 + max_timestamp * 0.15))))
+    return 300
+
+
+def _unlink_quietly(path: Optional[str]) -> None:
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+
+
 def extract_facecam_scratch_video(
     video_path: str,
     facecam_box_str: str,
@@ -69,6 +86,46 @@ def extract_facecam_scratch_video(
     except Exception:
         x_norm, y_norm, w_norm, h_norm = 0.0, 0.0, 0.5, 0.5
 
+    # Lazy imports avoid circular import with scripts.gaming_split.
+    # Never mutate _CACHED_ENCODER or _CACHED_HWACCEL on per-VOD scratch failures.
+    try:
+        from scripts.gaming_split import get_best_hwaccel
+        hwaccel_args = list(get_best_hwaccel() or [])
+    except Exception as e:
+        logger.warning(f"Failed to probe HW accel for scratch extraction; using CPU decode: {e}")
+        hwaccel_args = []
+
+    try:
+        from scripts.gaming_split import get_best_encoder
+        codec, preset, _ = get_best_encoder()
+    except Exception as e:
+        logger.warning(f"Failed to probe encoder for scratch extraction; using libx264: {e}")
+        codec, preset = "libx264", "ultrafast"
+
+    cpu_codec, cpu_preset, cpu_extra = "libx264", "ultrafast", ["-crf", "28"]
+    # Cap HW scratch bitrate at 1M for 640px disk safety across NVENC/AMF/QSV.
+    hw_extra = ["-b:v", "1M"]
+    use_cuda = bool(hwaccel_args)
+
+    raw_attempts: List[Tuple[List[str], str, str, List[str]]] = []
+    if use_cuda and codec != "libx264":
+        raw_attempts.append((hwaccel_args, codec, preset, hw_extra))
+    if codec != "libx264":
+        raw_attempts.append(([], codec, preset, hw_extra))
+    if use_cuda and codec == "libx264":
+        raw_attempts.append((hwaccel_args, cpu_codec, cpu_preset, cpu_extra))
+    raw_attempts.append(([], cpu_codec, cpu_preset, cpu_extra))
+
+    attempts: List[Tuple[List[str], str, str, List[str]]] = []
+    seen = set()
+    for att in raw_attempts:
+        key = (tuple(att[0]), att[1], att[2], tuple(att[3]))
+        if key not in seen:
+            seen.add(key)
+            attempts.append(att)
+
+    timeout_sec = _compute_scratch_timeout(max_timestamp)
+
     scratch_path = None
     try:
         temp_file = tempfile.NamedTemporaryFile(
@@ -86,44 +143,62 @@ def extract_facecam_scratch_video(
             f"scale='min(640,iw)':-2"
         )
 
-        cmd = ["ffmpeg", "-y", "-i", video_path]
-        if max_timestamp is not None and max_timestamp >= 0:
-            cmd.extend(["-to", str(round(max_timestamp + 2.0, 2))])
-        cmd.extend([
-            "-vf", vf_filter,
-            "-c:v", "libx264",
-            "-preset", "ultrafast",
-            "-crf", "28",
-            "-an", "-sn", "-dn",
-            scratch_path,
-        ])
+        last_err: Optional[Exception] = None
+        for idx, (att_hwaccel, att_codec, att_preset, att_extra) in enumerate(attempts, start=1):
+            cmd = ["ffmpeg", "-y"]
+            if att_hwaccel:
+                # Place hwaccel before -i; omit -hwaccel_output_format cuda because crop/scale are CPU filters.
+                cmd.extend(att_hwaccel)
+            cmd.extend(["-i", video_path])
+            if max_timestamp is not None and max_timestamp >= 0:
+                cmd.extend(["-to", str(round(max_timestamp + 2.0, 2))])
+            cmd.extend([
+                "-vf", vf_filter,
+                "-c:v", att_codec,
+                "-preset", att_preset,
+                *att_extra,
+                "-an", "-sn", "-dn",
+                scratch_path,
+            ])
 
-        subprocess.run(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            check=True,
-            timeout=60,
-        )
+            try:
+                subprocess.run(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    check=True,
+                    timeout=timeout_sec,
+                )
+                last_err = None
+                break
+            except subprocess.CalledProcessError as e:
+                last_err = e
+                _unlink_quietly(scratch_path)
+                mode = f"{' '.join(att_hwaccel)}+{att_codec}" if att_hwaccel else f"cpu+{att_codec}"
+                logger.warning(
+                    f"Scratch extraction attempt {idx}/{len(attempts)} ({mode}) "
+                    f"failed for {video_path}: {e}"
+                )
+                continue
+            except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
+                logger.warning(f"Failed to extract facecam scratch video from {video_path}: {e}")
+                _unlink_quietly(scratch_path)
+                return None
+
+        if last_err is not None:
+            _unlink_quietly(scratch_path)
+            return None
 
         if not os.path.exists(scratch_path) or os.path.getsize(scratch_path) == 0:
             logger.warning(f"Scratch video was not created or is empty: {scratch_path}")
-            if scratch_path and os.path.exists(scratch_path):
-                try:
-                    os.remove(scratch_path)
-                except Exception:
-                    pass
+            _unlink_quietly(scratch_path)
             return None
 
         return scratch_path
 
     except Exception as e:
         logger.warning(f"Failed to extract facecam scratch video from {video_path}: {e}")
-        if scratch_path and os.path.exists(scratch_path):
-            try:
-                os.remove(scratch_path)
-            except Exception:
-                pass
+        _unlink_quietly(scratch_path)
         return None
 
 
