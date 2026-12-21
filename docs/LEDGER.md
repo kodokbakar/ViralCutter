@@ -35,6 +35,9 @@
 | `issue-33` | Async `rclone` import mode for large (8GB+) videos and GDrive WebUI tab | dev-33 / tester-33 / reviewer-33 / integrator-all (Swarm) | `feat/issue-33` (cleaned) | `DONE` | Commits `06ae710`, `da55653`, `3d54c78`, merged `f46b4e7`; Tester PASS & Reviewer APPROVE; included in `main` `203 passed` (`py_compile` exit 0); `tsc`/`vitest` & live `rclone` deferred |
 | `issue-34` | Enable NVDEC hardware decoding (`-hwaccel cuda`) in `gaming_split.py` | dev-34 / tester-34 / reviewer-34 / integrator-all (Swarm) | `feat/issue-34` (cleaned) | `DONE` | Commit `b5fde14`, merged `4346748`; Tester PASS & Reviewer APPROVE; included in `main` `203 + 4 passed` (`py_compile` exit 0); live CUDA Colab E2E deferred |
 | `issue-35` | Use NVDEC/NVENC instead of hardcoded `libx264` in `extract_facecam_scratch_video` | dev-35 / tester-35 / reviewer-35 / integrator-all (Swarm) | `feat/issue-35` (cleaned) | `DONE` | Commits `9855fe2`, `83cd064`, merged `657dfe5`; Tester PASS & Reviewer APPROVE; included in `main` `203 passed` (`py_compile` exit 0); live Drive VOD CUDA E2E deferred |
+| `issue-36` | Offload/optimize `gaming_split.py` filtergraph (`blurred_bg` downscale-blur + probed CUDA filters) | planner-36 (Swarm) | `feat/issue-36` (pending after #37) | `WIP` | Planning in parallel; stacked atop `feat/issue-37` |
+| `issue-37` | Decouple `get_max_render_workers()` from `os.cpu_count() // 2` under NVENC + session-limit retry | planner-37 (Swarm) | `feat/issue-37` (pending after #38) | `WIP` | Planning in parallel; stacked atop `fix/issue-38` |
+| `issue-38` | Fix global NVENC demotion on non-NVENC errors and upgrade preset from `p1` CBR `5M` to VBR CQ | planner-38 (Swarm) | `fix/issue-38` / `ViralCutter-wt/issue-38` | `WIP` | Worktree created; planning in parallel |
 
 Status: `TODO` · `WIP` · `BLOCKED` · `DONE`
 
