@@ -15,6 +15,8 @@ export interface GamingCropEditorProps {
   onLayoutChange?: (layout: GamingLayout) => void;
   killfeedCrop?: string;
   onKillfeedChange?: (killfeedCrop: string) => void;
+  killfeedOcr?: boolean;
+  onKillfeedOcrChange?: (enabled: boolean) => void;
   onChange: (facecamCrop: string, gameplayCrop: string) => void;
 }
 
@@ -105,6 +107,8 @@ export const GamingCropEditor: React.FC<GamingCropEditorProps> = ({
   onLayoutChange,
   killfeedCrop,
   onKillfeedChange,
+  killfeedOcr = false,
+  onKillfeedOcrChange,
   onChange,
 }) => {
   const currentLayout: GamingLayout = layout || 'split_30_70';
@@ -186,6 +190,7 @@ export const GamingCropEditor: React.FC<GamingCropEditorProps> = ({
       onKillfeedChange?.(formatBox(killfeed));
     } else {
       onKillfeedChange?.('');
+      onKillfeedOcrChange?.(false);
     }
   };
 
@@ -816,6 +821,25 @@ export const GamingCropEditor: React.FC<GamingCropEditorProps> = ({
             />
             <Crosshair className="h-3.5 w-3.5 text-amber-400" />
             <span>Killfeed Box</span>
+          </label>
+          <label
+            className={`flex items-center space-x-1.5 text-[11px] select-none ${
+              killfeedEnabled ? 'cursor-pointer text-zinc-300' : 'cursor-not-allowed text-zinc-500 opacity-60'
+            }`}
+            title={
+              killfeedEnabled
+                ? 'Detect killfeed/HUD highlights with optional PaddleOCR'
+                : 'Enable Killfeed Box first'
+            }
+          >
+            <input
+              type="checkbox"
+              checked={Boolean(killfeedEnabled && killfeedOcr)}
+              disabled={!killfeedEnabled}
+              onChange={(e) => onKillfeedOcrChange?.(e.target.checked)}
+              className="rounded bg-zinc-800 border-zinc-700 text-amber-500 focus:ring-0 focus:ring-offset-0 disabled:cursor-not-allowed"
+            />
+            <span>OCR Highlight</span>
           </label>
         </div>
       </div>

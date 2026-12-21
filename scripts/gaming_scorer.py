@@ -67,8 +67,9 @@ def fuse_gaming_scores(
     speech_events: Optional[List[Dict[str, Any]]] = None,
     isolated_audio_penalty: float = 0.6,
     convergence_boost: float = 1.15,
+    ocr_events: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Combines audio, facecam, and keyword events into a unified score curve."""
+    """Combines audio, facecam, keyword, and optional OCR events into a unified score curve."""
     try:
         audio_events = list(audio_events) if audio_events is not None else []
     except TypeError:
@@ -81,6 +82,10 @@ def fuse_gaming_scores(
         face_events = list(face_events) if face_events is not None else []
     except TypeError:
         face_events = []
+    try:
+        ocr_events = list(ocr_events) if ocr_events is not None else []
+    except TypeError:
+        ocr_events = []
 
     tol_sec = max(0.0, _safe_float(tolerance_sec, 3.0))
 
@@ -90,11 +95,23 @@ def fuse_gaming_scores(
             has_face = True
             break
 
-    w_audio = 0.50 if has_face else 0.70
-    w_face = 0.30 if has_face else 0.00
-    w_kw = 0.20 if has_face else 0.30
+    has_ocr_modality = any(
+        isinstance(o, dict) and _safe_float(o.get("score"), 0.0) > 0.0
+        for o in ocr_events
+    )
 
-    # Candidate anchors from the UNION of audio, keyword, and face events
+    if has_ocr_modality:
+        if has_face:
+            w_audio, w_face, w_kw, w_ocr = 0.35, 0.20, 0.15, 0.30
+        else:
+            w_audio, w_face, w_kw, w_ocr = 0.50, 0.00, 0.20, 0.30
+    else:
+        w_audio = 0.50 if has_face else 0.70
+        w_face = 0.30 if has_face else 0.00
+        w_kw = 0.20 if has_face else 0.30
+        w_ocr = 0.00
+
+    # Candidate anchors from the UNION of audio, keyword, face, and OCR events
     candidate_ts_list = []
     for ev in audio_events:
         if isinstance(ev, dict):
@@ -111,11 +128,16 @@ def fuse_gaming_scores(
             ts = _safe_float(ev.get("timestamp"), None)
             if ts is not None and ts >= 0.0 and not isinstance(ev.get("timestamp"), bool):
                 candidate_ts_list.append((ts, 2, _safe_float(ev.get("score"), 0.0)))
+    for ev in ocr_events:
+        if isinstance(ev, dict):
+            ts = _safe_float(ev.get("timestamp"), None)
+            if ts is not None and ts >= 0.0 and not isinstance(ev.get("timestamp"), bool):
+                candidate_ts_list.append((ts, 3, _safe_float(ev.get("score"), 0.0)))
 
     if not candidate_ts_list:
         return []
 
-    # Cluster timestamps within tol_sec, prioritizing audio, then keyword, then face, sorted by score descending
+    # Cluster timestamps within tol_sec, prioritizing audio, keyword, face, then OCR, sorted by score descending
     candidate_ts_list.sort(key=lambda item: (item[1], -item[2], item[0]))
     anchor_timestamps = []
     for ts, prio, sc in candidate_ts_list:
@@ -141,12 +163,24 @@ def fuse_gaming_scores(
                 if f_ts is not None and abs(f_ts - ts) <= tol_sec:
                     f_score = max(f_score, _safe_float(f.get("score"), 0.0))
 
-        composite = (a_score * w_audio) + (f_score * w_face) + (kw_score * w_kw)
+        o_score = 0.0
+        ocr_labels = []
+        for o in ocr_events:
+            if isinstance(o, dict):
+                o_ts = _safe_float(o.get("timestamp"), None)
+                if o_ts is not None and abs(o_ts - ts) <= tol_sec:
+                    o_score = max(o_score, _safe_float(o.get("score"), 0.0))
+                    pats = o.get("matched_patterns", [])
+                    if isinstance(pats, (list, tuple, set)):
+                        ocr_labels.extend(pats)
+
+        composite = (a_score * w_audio) + (f_score * w_face) + (kw_score * w_kw) + (o_score * w_ocr)
 
         # Modality presence
         has_audio = a_score > 0.0
         has_kw = kw_score > 0.0
         has_face = f_score > 0.0
+        has_ocr = o_score > 0.0
 
         # Speech presence check
         has_speech = False
@@ -172,19 +206,23 @@ def fuse_gaming_scores(
             except Exception:
                 has_speech = False
 
-        # Isolated audio junk penalty (loud audio spike with no face reaction, keywords, or speech)
+        # Isolated audio junk penalty (loud audio spike with no face reaction, keywords, speech, or OCR)
         is_isolated = False
-        if has_audio and not has_kw and not has_face and not has_speech:
+        if has_audio and not has_kw and not has_face and not has_speech and not has_ocr:
             composite = composite * max(0.0, _safe_float(isolated_audio_penalty, 0.6))
             is_isolated = True
 
         # Multi-signal convergence boost (2+ modalities co-occur)
-        modalities_count = sum(1 for m in (has_audio, has_kw, has_face) if m)
+        modalities_count = sum(1 for m in (has_audio, has_kw, has_face, has_ocr) if m)
         is_converged = False
         if modalities_count >= 2:
             boost = max(1.0, _safe_float(convergence_boost, 1.15))
             composite = min(100.0, composite * boost)
             is_converged = True
+
+        # Quiet-clutch rescue for high-confidence OCR-only plays
+        if has_ocr and o_score >= 60.0 and not has_audio and not has_kw and not has_face:
+            composite = min(100.0, max(composite, o_score * 0.65))
 
         matched_kws = []
         for k in keyword_events:
@@ -201,7 +239,9 @@ def fuse_gaming_scores(
             "audio_score": a_score,
             "face_score": f_score,
             "keyword_score": kw_score,
+            "ocr_score": o_score,
             "keywords": sorted(list(set(matched_kws))),
+            "ocr_patterns": sorted(list(set(ocr_labels))),
             "converged": is_converged,
             "isolated_audio": is_isolated,
         })
@@ -633,6 +673,9 @@ def run_gaming_clipping_pipeline(
     base_url: Optional[str] = None,
     rms_values: Optional[List[float]] = None,
     audio_path: Optional[str] = None,
+    killfeed_box: Optional[str] = None,
+    killfeed_ocr: bool = False,
+    ocr_stride_sec: float = 1.0,
 ) -> Dict[str, Any]:
     """Runs the full offline gaming clipping detection pipeline."""
     video_str = str(video_path) if video_path else None
@@ -696,6 +739,27 @@ def run_gaming_clipping_pipeline(
                     candidate_timestamps=candidate_ts
                 )
 
+    # 3.5 Optional Killfeed / HUD OCR highlight detection
+    ocr_events = []
+    kf_str = str(killfeed_box).strip() if killfeed_box is not None else ""
+    if killfeed_ocr and kf_str and kf_str.lower() not in ("none", "off", "no", "false") and video_str and os.path.exists(video_str):
+        from scripts import gaming_ocr_detector
+        try:
+            ocr_events = gaming_ocr_detector.detect_killfeed_events(
+                video_path=video_str,
+                killfeed_box_str=kf_str,
+                sample_stride_sec=ocr_stride_sec,
+                max_timestamp=video_duration or None,
+            )
+        except Exception as e:
+            print(f"[GAMING-SCORER] Warning: Killfeed OCR failed, continuing without OCR: {e}")
+            ocr_events = []
+        finally:
+            try:
+                gaming_ocr_detector.release_ocr_engine()
+            except Exception:
+                pass
+
     # 4. Fusion and NMS
     fused = fuse_gaming_scores(
         audio_events,
@@ -704,6 +768,7 @@ def run_gaming_clipping_pipeline(
         speech_events=transcript_words,
         isolated_audio_penalty=0.6,
         convergence_boost=1.15,
+        ocr_events=ocr_events,
     )
     num_limit = int(_safe_float(num_segments, 5.0) or 5)
     peaks = apply_non_maximum_suppression(fused, radius_sec=45.0)[:max(1, num_limit)]

@@ -38,6 +38,7 @@ export interface JobRunRequest {
   gaming_gameplay_crop?: string;
   gaming_layout?: GamingLayout | string;
   gaming_killfeed_crop?: string;
+  gaming_killfeed_ocr?: boolean;
   manual_crop?: string;
 
   // Whisper & Audio

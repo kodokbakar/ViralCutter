@@ -1234,3 +1234,148 @@ def test_refine_gaming_candidates_mock_network_timeout():
         assert res[0]["title"]
         assert res[0]["hook_title"] == res[0]["title"]
 
+
+def test_fuse_gaming_scores_four_modality_with_ocr():
+    audio_events = [{"timestamp": 30.0, "score": 80.0}]
+    keyword_events = [{"timestamp": 30.0, "score": 90.0, "matched_words": ["clutch"]}]
+    face_events = [{"timestamp": 30.0, "score": 70.0}]
+    ocr_events = [{"timestamp": 30.0, "score": 80.0, "matched_patterns": ["ACE", "HEADSHOT"]}]
+
+    fused = fuse_gaming_scores(audio_events, keyword_events, face_events, ocr_events=ocr_events)
+    assert len(fused) == 1
+    # 80*0.35 + 70*0.20 + 90*0.15 + 80*0.30 = 28 + 14 + 13.5 + 24 = 79.5
+    # With convergence boost 1.15 -> 91.425 -> 91.4
+    assert fused[0]["score"] == pytest.approx(91.4, abs=0.2)
+    assert fused[0]["ocr_score"] == 80.0
+    assert fused[0]["ocr_patterns"] == ["ACE", "HEADSHOT"]
+    assert fused[0]["converged"] is True
+    assert fused[0]["isolated_audio"] is False
+
+
+def test_fuse_gaming_scores_three_modality_no_face_with_ocr():
+    audio_events = [{"timestamp": 25.0, "score": 80.0}]
+    keyword_events = [{"timestamp": 25.0, "score": 60.0}]
+    ocr_events = [{"timestamp": 25.0, "score": 70.0, "matched_patterns": ["TRIPLE KILL"]}]
+
+    fused = fuse_gaming_scores(audio_events, keyword_events, [], ocr_events=ocr_events)
+    assert len(fused) == 1
+    # 80*0.50 + 60*0.20 + 70*0.30 = 40 + 12 + 21 = 73.0
+    # With convergence boost 1.15 -> 83.95 -> 84.0
+    assert fused[0]["score"] == pytest.approx(84.0, abs=0.2)
+    assert fused[0]["ocr_score"] == 70.0
+    assert fused[0]["ocr_patterns"] == ["TRIPLE KILL"]
+    assert fused[0]["converged"] is True
+
+
+def test_fuse_gaming_scores_ocr_suppresses_isolated_audio_penalty_and_converges():
+    audio_events = [{"timestamp": 40.0, "score": 80.0}]
+    ocr_events = [{"timestamp": 40.0, "score": 95.0, "matched_patterns": ["ACE"]}]
+
+    fused = fuse_gaming_scores(audio_events, [], [], isolated_audio_penalty=0.5, ocr_events=ocr_events)
+    assert len(fused) == 1
+    # 80*0.50 + 95*0.30 = 68.5; converged boost 1.15 -> 78.775 -> 78.8
+    assert fused[0]["isolated_audio"] is False
+    assert fused[0]["converged"] is True
+    assert fused[0]["score"] == pytest.approx(78.8, abs=0.2)
+
+
+def test_fuse_gaming_scores_quiet_clutch_rescue_and_noise_threshold():
+    # Silent ACE (o=95) -> max(28.5, 95*0.65=61.75) -> 61.8
+    high_ocr = [{"timestamp": 60.0, "score": 95.0, "matched_patterns": ["ACE"]}]
+    fused_high = fuse_gaming_scores([], [], [], ocr_events=high_ocr)
+    assert len(fused_high) == 1
+    assert fused_high[0]["timestamp"] == 60.0
+    assert fused_high[0]["score"] == pytest.approx(61.8, abs=0.1)
+    assert fused_high[0]["ocr_patterns"] == ["ACE"]
+    assert fused_high[0]["converged"] is False
+
+    # Weak silent hit (o=55 < 60) -> 55*0.30 = 16.5 (no rescue)
+    low_ocr = [{"timestamp": 75.0, "score": 55.0, "matched_patterns": ["DEAD"]}]
+    fused_low = fuse_gaming_scores([], [], [], ocr_events=low_ocr)
+    assert len(fused_low) == 1
+    assert fused_low[0]["score"] == pytest.approx(16.5, abs=0.1)
+
+
+@patch("scripts.gaming_ocr_detector.release_ocr_engine")
+@patch("scripts.gaming_ocr_detector.detect_killfeed_events")
+@patch("scripts.gaming_keyword_detector.scan_shout_keywords")
+@patch("scripts.gaming_audio_detector.detect_audio_events")
+@patch("scripts.gaming_audio_detector.extract_audio_rms_curve")
+def test_run_gaming_clipping_pipeline_skips_ocr_when_disabled_or_missing_box(
+    mock_rms, mock_audio_ev, mock_kw, mock_detect_ocr, mock_release_ocr, tmp_path
+):
+    mock_rms.return_value = ([0.1] * 50, 0.1, 0.02)
+    mock_audio_ev.return_value = [{"timestamp": 25.0, "score": 80.0}]
+    mock_kw.return_value = []
+    vid = tmp_path / "vid.mp4"
+    vid.write_text("dummy")
+
+    run_gaming_clipping_pipeline(
+        video_path=str(vid),
+        project_folder=str(tmp_path),
+        transcript_words=[],
+        video_duration=60.0,
+        killfeed_box="0.7,0.05,0.25,0.12",
+        killfeed_ocr=False,
+    )
+    run_gaming_clipping_pipeline(
+        video_path=str(vid),
+        project_folder=str(tmp_path),
+        transcript_words=[],
+        video_duration=60.0,
+        killfeed_box=None,
+        killfeed_ocr=True,
+    )
+    mock_detect_ocr.assert_not_called()
+    mock_release_ocr.assert_not_called()
+
+
+@patch("scripts.gaming_ocr_detector.release_ocr_engine")
+@patch("scripts.gaming_ocr_detector.detect_killfeed_events")
+@patch("scripts.gaming_keyword_detector.scan_shout_keywords")
+@patch("scripts.gaming_audio_detector.detect_audio_events")
+@patch("scripts.gaming_audio_detector.extract_audio_rms_curve")
+def test_run_gaming_clipping_pipeline_ocr_enabled_and_error_fallback(
+    mock_rms, mock_audio_ev, mock_kw, mock_detect_ocr, mock_release_ocr, tmp_path
+):
+    mock_rms.return_value = ([0.1] * 50, 0.1, 0.02)
+    mock_audio_ev.return_value = []
+    mock_kw.return_value = []
+    mock_detect_ocr.return_value = [{"timestamp": 30.0, "score": 95.0, "matched_patterns": ["ACE"]}]
+
+    vid = tmp_path / "vid.mp4"
+    vid.write_text("dummy")
+
+    res = run_gaming_clipping_pipeline(
+        video_path=str(vid),
+        project_folder=str(tmp_path),
+        transcript_words=[],
+        video_duration=60.0,
+        killfeed_box="0.7,0.05,0.25,0.12",
+        killfeed_ocr=True,
+        ocr_stride_sec=0.5,
+    )
+    assert len(res["segments"]) == 1
+    assert res["segments"][0]["score"] == 62
+    mock_detect_ocr.assert_called_once_with(
+        video_path=str(vid),
+        killfeed_box_str="0.7,0.05,0.25,0.12",
+        sample_stride_sec=0.5,
+        max_timestamp=60.0,
+    )
+    mock_release_ocr.assert_called_once()
+
+    # Fallback cleanly when OCR detector raises
+    mock_detect_ocr.side_effect = RuntimeError("boom")
+    mock_audio_ev.return_value = [{"timestamp": 25.0, "score": 80.0}]
+    res_fb = run_gaming_clipping_pipeline(
+        video_path=str(vid),
+        project_folder=str(tmp_path),
+        transcript_words=[],
+        video_duration=60.0,
+        killfeed_box="0.7,0.05,0.25,0.12",
+        killfeed_ocr=True,
+    )
+    assert len(res_fb["segments"]) == 1
+    assert mock_release_ocr.call_count == 2
+

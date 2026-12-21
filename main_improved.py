@@ -235,6 +235,12 @@ def build_parser():
         help="Normalized x,y,w,h crop coordinates for killfeed overlay in gaming split mode"
     )
     parser.add_argument(
+        "--gaming-killfeed-ocr",
+        action="store_true",
+        default=False,
+        help="Enable optional GPU-accelerated Killfeed/HUD OCR highlight detection"
+    )
+    parser.add_argument(
         "--manual-crop",
         type=str,
         default=None,
@@ -886,6 +892,17 @@ def main():
                         if (facecam_crop == "auto" or not facecam_crop) and video_file:
                             facecam_crop = gaming_facecam_detector.auto_detect_facecam_box(video_file)
                             args.gaming_facecam = facecam_crop
+                        kf_ocr_enabled = bool(getattr(args, "gaming_killfeed_ocr", False))
+                        kf_box_arg = getattr(args, "gaming_killfeed", None)
+                        if kf_ocr_enabled and kf_box_arg and str(kf_box_arg).strip().lower() not in ("", "none", "off", "no", "false"):
+                            try:
+                                import gc
+                                gc.collect()
+                                import torch
+                                if torch.cuda.is_available():
+                                    torch.cuda.empty_cache()
+                            except Exception:
+                                pass
                         viral_segments = gaming_scorer.run_gaming_clipping_pipeline(
                             video_path=video_file,
                             project_folder=project_folder,
@@ -901,6 +918,8 @@ def main():
                             ai_model_name=getattr(args, "ai_model_name", None),
                             base_url=getattr(args, "ai_base_url", None),
                             audio_path=cached_audio,
+                            killfeed_box=kf_box_arg,
+                            killfeed_ocr=kf_ocr_enabled,
                         )
                     elif args.smart_clipping:
                         print(i18n("Running Automated Smart-Clipping (Mode: {})...").format(args.smart_clipping_mode))
