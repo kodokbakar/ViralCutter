@@ -1696,6 +1696,184 @@ describe('Phase 4 Frontend Tabs & Job Workflow Integration', () => {
         vi.useRealTimers();
       }
     });
+
+    it('clears stale selection on mode switch, fetches rclone remote, and sends valid rclone payload', async () => {
+      vi.spyOn(gdriveApi, 'getStatus').mockResolvedValue({
+        available: true,
+        mode: 'colab_mount',
+        message: 'Google Drive mounted via Colab (/content/drive/MyDrive)',
+        rclone_available: true,
+        rclone_remotes: ['gdrive'],
+        available_modes: ['colab_mount', 'rclone'],
+      });
+      const listMock = vi
+        .spyOn(gdriveApi, 'listVideos')
+        .mockResolvedValueOnce([
+          {
+            id: '/content/drive/MyDrive/mounted.mp4',
+            name: 'mounted.mp4',
+            size: 50 * 1024 * 1024,
+            size_formatted: '50.0 MB',
+            path: '/content/drive/MyDrive/mounted.mp4',
+            source_mode: 'colab_mount',
+          },
+        ])
+        .mockResolvedValueOnce([
+          {
+            id: 'gdrive:clips/remote.mp4',
+            name: 'remote.mp4',
+            size: 80 * 1024 * 1024,
+            size_formatted: '80.0 MB',
+            path: 'clips/remote.mp4',
+            remote: 'gdrive',
+            source_mode: 'rclone',
+          },
+        ]);
+      const importMock = vi.spyOn(gdriveApi, 'importVideo').mockResolvedValue({
+        status: 'queued',
+        video_path: '/virals/remote/remote.mp4',
+        project_folder: '/virals/remote',
+        transfer_id: 'tx_mode_switch',
+        mode: 'rclone',
+        bytes_total: 80 * 1024 * 1024,
+      });
+      vi.spyOn(gdriveApi, 'getTransferStatus').mockResolvedValue({
+        transfer_id: 'tx_mode_switch',
+        status: 'completed',
+        mode: 'rclone',
+        remote: 'gdrive',
+        remote_path: 'clips/remote.mp4',
+        filename: 'remote.mp4',
+        bytes_transferred: 80 * 1024 * 1024,
+        total_bytes: 80 * 1024 * 1024,
+        percent: 100,
+        video_path: '/virals/remote/remote.mp4',
+        project_folder: '/virals/remote',
+        started_at: '2026-01-01T00:00:00Z',
+      });
+
+      const { container, unmount } = renderComponent(<GDriveTab />);
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      // Select colab_mount item
+      const selectMountedBtn = Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Select'
+      );
+      act(() => {
+        selectMountedBtn?.click();
+      });
+      const selectedInput = container.querySelector('#gdrive-selected-file') as HTMLInputElement;
+      expect(selectedInput.value).toContain('mounted.mp4');
+
+      // Switch to rclone mode: clears stale selection and fetches mode=rclone with first remote
+      const modeSelect = container.querySelector(
+        '[data-testid="gdrive-transfer-mode-select"]'
+      ) as HTMLSelectElement;
+      await act(async () => {
+        setNativeValue(modeSelect, 'rclone');
+      });
+
+      expect(selectedInput.value).toBe('');
+      expect(listMock).toHaveBeenCalledWith(
+        expect.objectContaining({ mode: 'rclone', remote: 'gdrive' })
+      );
+      const importBtn = container.querySelector(
+        '[data-testid="import-gdrive-button"]'
+      ) as HTMLButtonElement;
+      expect(importBtn.disabled).toBe(true);
+
+      // Select the rclone item and submit
+      const selectRemoteBtn = Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Select'
+      );
+      act(() => {
+        selectRemoteBtn?.click();
+      });
+      expect(importBtn.disabled).toBe(false);
+
+      await act(async () => {
+        importBtn.click();
+      });
+
+      expect(importMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          transfer_mode: 'rclone',
+          remote: 'gdrive',
+          remote_path: 'clips/remote.mp4',
+        })
+      );
+
+      unmount();
+    });
+
+    it('shows warning banner, clears stale videos, and blocks import when rclone has no configured remotes', async () => {
+      vi.spyOn(gdriveApi, 'getStatus').mockResolvedValue({
+        available: true,
+        mode: 'colab_mount',
+        message: 'Google Drive mounted via Colab (/content/drive/MyDrive)',
+        rclone_available: true,
+        rclone_remotes: [],
+        available_modes: ['colab_mount', 'rclone'],
+      });
+      const listMock = vi.spyOn(gdriveApi, 'listVideos').mockResolvedValue([
+        {
+          id: '/content/drive/MyDrive/mounted.mp4',
+          name: 'mounted.mp4',
+          size: 50 * 1024 * 1024,
+          size_formatted: '50.0 MB',
+          path: '/content/drive/MyDrive/mounted.mp4',
+          source_mode: 'colab_mount',
+        },
+      ]);
+      const importMock = vi.spyOn(gdriveApi, 'importVideo');
+
+      const { container, unmount } = renderComponent(<GDriveTab />);
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      // Banner visible whenever rclone is installed with 0 remotes
+      const warningBanner = container.querySelector('[data-testid="rclone-no-remotes-warning"]');
+      expect(warningBanner).toBeTruthy();
+      expect(warningBanner?.textContent).toContain('rclone config');
+
+      // Select colab_mount item then switch to rclone
+      const selectBtn = Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Select'
+      );
+      act(() => {
+        selectBtn?.click();
+      });
+
+      const listCallsBefore = listMock.mock.calls.length;
+      const modeSelect = container.querySelector(
+        '[data-testid="gdrive-transfer-mode-select"]'
+      ) as HTMLSelectElement;
+      await act(async () => {
+        setNativeValue(modeSelect, 'rclone');
+      });
+
+      // Stale colab_mount video list and selection are cleared; no mode=rclone fetch attempted
+      expect(listMock.mock.calls.length).toBe(listCallsBefore);
+      expect(container.textContent).not.toContain('mounted.mp4');
+      expect((container.querySelector('#gdrive-selected-file') as HTMLInputElement).value).toBe('');
+
+      const importBtn = container.querySelector(
+        '[data-testid="import-gdrive-button"]'
+      ) as HTMLButtonElement;
+      expect(importBtn.disabled).toBe(true);
+
+      // Even if form submit fires directly, importVideo must not be called
+      const importForm = importBtn.closest('form');
+      await act(async () => {
+        importForm?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      });
+      expect(importMock).not.toHaveBeenCalled();
+
+      unmount();
+    });
   });
 
   // -------------------------------------------------------------

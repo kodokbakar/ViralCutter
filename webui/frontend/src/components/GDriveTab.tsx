@@ -47,6 +47,15 @@ function formatBytes(bytes?: number | null): string {
   return idx === 0 ? `${val} B` : `${val.toFixed(1)} ${units[idx]}`;
 }
 
+function isRelativeRemotePath(path?: string | null): boolean {
+  if (!path) return false;
+  const trimmed = path.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/') || trimmed.startsWith('\\')) return false;
+  if (/^[A-Za-z]:/.test(trimmed)) return false;
+  return true;
+}
+
 export const GDriveTab: React.FC<GDriveTabProps> = ({
   onSelectVideo,
   defaultProjectName = '',
@@ -113,6 +122,8 @@ export const GDriveTab: React.FC<GDriveTabProps> = ({
       const remotes = res.rclone_remotes ?? [];
       if (remotes.length > 0) {
         setSelectedRemote((prev) => (prev && remotes.includes(prev) ? prev : remotes[0]));
+      } else {
+        setSelectedRemote('');
       }
 
       const modes = res.available_modes ?? (res.mode && res.mode !== 'unconfigured' ? [res.mode] : []);
@@ -241,9 +252,24 @@ export const GDriveTab: React.FC<GDriveTabProps> = ({
   // Handle transfer mode change
   const handleTransferModeChange = (nextMode: GDriveTransferMode) => {
     setTransferMode(nextMode);
+    setSelectedVideo(null);
     setImportError(null);
-    if (nextMode === 'rclone' && selectedRemote) {
-      void fetchVideos(searchQuery, false, 'rclone', selectedRemote);
+    setImportResult(null);
+    if (nextMode === 'rclone') {
+      if (rcloneRemotes.length > 0) {
+        const remoteToUse =
+          selectedRemote && rcloneRemotes.includes(selectedRemote)
+            ? selectedRemote
+            : rcloneRemotes[0];
+        if (remoteToUse !== selectedRemote) {
+          setSelectedRemote(remoteToUse);
+        }
+        void fetchVideos(searchQuery, false, 'rclone', remoteToUse);
+      } else {
+        setSelectedRemote('');
+        setVideos([]);
+        setLoadingVideos(false);
+      }
     } else if (nextMode === 'symlink') {
       void fetchVideos(searchQuery, false, 'colab_mount');
     } else if (nextMode === 'oauth') {
@@ -292,30 +318,61 @@ export const GDriveTab: React.FC<GDriveTabProps> = ({
     e.preventDefault();
     if (!selectedVideo) return;
 
+    const payload: GDriveImportRequest = {
+      file_id: selectedVideo.id,
+      file_path: selectedVideo.path || undefined,
+      project_name: importProjectName.trim() || undefined,
+    };
+
+    const isRcloneMode = transferMode === 'rclone';
+    const isRcloneItem = selectedVideo.source_mode === 'rclone';
+
+    if (isRcloneItem && !isRcloneMode) {
+      setImportError('Selected file is from an rclone remote. Switch Transfer Method to rclone to import it.');
+      return;
+    }
+
+    if (isRcloneMode) {
+      if (rcloneRemotes.length === 0) {
+        setImportError(
+          'rclone is installed, but no remote is configured yet. Run rclone config in Colab or use Symlink.'
+        );
+        return;
+      }
+      if (!isRcloneItem) {
+        setImportError(
+          'Selected file is not from an rclone remote. Switch to Symlink mode or pick a file from an rclone remote.'
+        );
+        return;
+      }
+      const targetRemote = (selectedVideo.remote || selectedRemote || '').trim();
+      if (!targetRemote) {
+        setImportError('No rclone remote selected. Choose a configured remote before importing.');
+        return;
+      }
+      const targetRemotePath = (selectedVideo.path || '').trim();
+      if (!isRelativeRemotePath(targetRemotePath)) {
+        setImportError(
+          'Selected item does not have a valid relative rclone remote path and cannot be imported via rclone.'
+        );
+        return;
+      }
+      payload.transfer_mode = 'rclone';
+      payload.remote = targetRemote;
+      payload.remote_path = targetRemotePath;
+      if (selectedVideo.size != null) {
+        payload.expected_size = selectedVideo.size;
+      }
+    } else if (transferMode === 'oauth' && !selectedVideo.path) {
+      payload.transfer_mode = 'oauth';
+    }
+
     setIsImporting(true);
     setImportError(null);
     setImportResult(null);
     setActiveTransfer(null);
 
     try {
-      const payload: GDriveImportRequest = {
-        file_id: selectedVideo.id,
-        file_path: selectedVideo.path || undefined,
-        project_name: importProjectName.trim() || undefined,
-      };
-
-      const isRcloneRequest = transferMode === 'rclone' || selectedVideo.source_mode === 'rclone';
-      if (isRcloneRequest) {
-        payload.transfer_mode = 'rclone';
-        payload.remote = selectedVideo.remote || selectedRemote || undefined;
-        payload.remote_path = selectedVideo.path || undefined;
-        if (selectedVideo.size != null) {
-          payload.expected_size = selectedVideo.size;
-        }
-      } else if (transferMode === 'oauth' && !selectedVideo.path) {
-        payload.transfer_mode = 'oauth';
-      }
-
       const res = await gdriveApi.importVideo(payload);
       if (!mountedRef.current) return;
 
@@ -404,6 +461,11 @@ export const GDriveTab: React.FC<GDriveTabProps> = ({
   const isTransferActive = Boolean(
     activeTransfer && !TERMINAL_TRANSFER_STATUSES.has(activeTransfer.status)
   );
+  const isRcloneSelectionInvalid =
+    transferMode === 'rclone' &&
+    (!selectedRemote || !selectedVideo || selectedVideo.source_mode !== 'rclone');
+  const isImportDisabled =
+    !selectedVideo || isImporting || isTransferActive || isRcloneSelectionInvalid;
 
   return (
     <div className="space-y-6">
@@ -455,6 +517,10 @@ export const GDriveTab: React.FC<GDriveTabProps> = ({
           type="button"
           onClick={() => {
             fetchStatus();
+            if (transferMode === 'rclone' && !selectedRemote) {
+              setVideos([]);
+              return;
+            }
             fetchVideos(
               searchQuery,
               true,
@@ -515,29 +581,37 @@ export const GDriveTab: React.FC<GDriveTabProps> = ({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  onKeyDown={(e) =>
-                    e.key === 'Enter' &&
+                  onKeyDown={(e) => {
+                    if (e.key !== 'Enter') return;
+                    if (transferMode === 'rclone' && !selectedRemote) {
+                      setVideos([]);
+                      return;
+                    }
                     fetchVideos(
                       searchQuery,
                       false,
                       transferMode === 'rclone' ? 'rclone' : undefined,
                       transferMode === 'rclone' && selectedRemote ? selectedRemote : undefined
-                    )
-                  }
+                    );
+                  }}
                   placeholder="Filter videos in Google Drive..."
                   className="w-full bg-zinc-800 border border-zinc-700 rounded-lg pl-9 pr-3 py-2 text-xs text-zinc-200 focus:outline-none focus:border-red-500"
                 />
               </div>
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  if (transferMode === 'rclone' && !selectedRemote) {
+                    setVideos([]);
+                    return;
+                  }
                   fetchVideos(
                     searchQuery,
                     false,
                     transferMode === 'rclone' ? 'rclone' : undefined,
                     transferMode === 'rclone' && selectedRemote ? selectedRemote : undefined
-                  )
-                }
+                  );
+                }}
                 disabled={loadingVideos}
                 className="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200"
               >
@@ -630,6 +704,20 @@ export const GDriveTab: React.FC<GDriveTabProps> = ({
                   {canOAuth && !canSymlink && <option value="oauth">OAuth API download</option>}
                   {canOAuth && canSymlink && <option value="oauth">OAuth API download</option>}
                 </select>
+              </div>
+            )}
+
+            {/* Warning when rclone is installed without configured remotes */}
+            {canRclone && rcloneRemotes.length === 0 && (
+              <div
+                data-testid="rclone-no-remotes-warning"
+                className="flex items-start space-x-2 text-xs text-amber-300 bg-amber-950/40 border border-amber-800/60 p-3 rounded-lg"
+              >
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>
+                  rclone is installed, but no remote is configured yet. Run{' '}
+                  <code className="font-mono text-amber-200">rclone config</code> in Colab or use Symlink.
+                </span>
               </div>
             )}
 
@@ -745,7 +833,7 @@ export const GDriveTab: React.FC<GDriveTabProps> = ({
             <button
               type="submit"
               data-testid="import-gdrive-button"
-              disabled={!selectedVideo || isImporting || isTransferActive}
+              disabled={isImportDisabled}
               className="w-full flex items-center justify-center space-x-2 rounded-lg bg-red-600 hover:bg-red-500 text-white px-4 py-2 text-xs font-semibold transition-colors disabled:opacity-50"
             >
               {isImporting || isTransferActive ? (
