@@ -15,6 +15,14 @@ def test_get_best_encoder_nvenc_success():
         assert preset == "p4"
         assert extra_args == ["-rc", "vbr", "-cq", "23", "-b:v", "0"]
         assert "5M" not in extra_args
+        probe_cmd = mock_run.call_args_list[1].args[0]
+        probe_kwargs = mock_run.call_args_list[1].kwargs
+        assert "s=256x256" in " ".join(probe_cmd)
+        assert "64x64" not in " ".join(probe_cmd)
+        assert "-frames:v" in probe_cmd and probe_cmd[probe_cmd.index("-frames:v") + 1] == "1"
+        assert "-hide_banner" in probe_cmd
+        assert "-loglevel" in probe_cmd and probe_cmd[probe_cmd.index("-loglevel") + 1] == "error"
+        assert probe_kwargs.get("timeout") == 10
 
 def test_get_best_encoder_fallback_on_probe_failure():
     with patch("scripts.gaming_split._CACHED_ENCODER", None), \
@@ -31,23 +39,35 @@ def test_get_best_encoder_nvenc_fails_checks_amf_and_qsv():
     with patch("scripts.gaming_split._CACHED_ENCODER", None), \
          patch("subprocess.run") as mock_run:
         mock_encoders = MagicMock(stdout=" V....D h264_nvenc NVIDIA NVENC H.264 encoder\n V....D h264_amf AMD AMF H.264 encoder\n")
-        mock_nvenc_fail = subprocess.CalledProcessError(255, ["ffmpeg"])
-        mock_run.side_effect = [mock_encoders, mock_nvenc_fail]
+        mock_nvenc_fail = subprocess.CalledProcessError(255, ["ffmpeg"], stderr=b"nvenc unavailable")
+        mock_amf_ok = MagicMock(returncode=0)
+        mock_run.side_effect = [mock_encoders, mock_nvenc_fail, mock_amf_ok]
 
         codec, preset, extra_args = gaming_split.get_best_encoder()
         assert codec == "h264_amf"
         assert preset == "speed"
+        assert mock_run.call_count == 3
+        amf_cmd = mock_run.call_args_list[2].args[0]
+        assert amf_cmd[amf_cmd.index("-c:v") + 1] == "h264_amf"
+        assert "s=256x256" in " ".join(amf_cmd)
+        assert mock_run.call_args_list[2].kwargs.get("timeout") == 10
 
 def test_get_best_encoder_nvenc_fails_checks_qsv_when_no_amf():
     with patch("scripts.gaming_split._CACHED_ENCODER", None), \
          patch("subprocess.run") as mock_run:
         mock_encoders = MagicMock(stdout=" V....D h264_nvenc NVIDIA NVENC H.264 encoder\n V....D h264_qsv Intel QuickSync H.264 encoder\n")
-        mock_nvenc_fail = subprocess.CalledProcessError(255, ["ffmpeg"])
-        mock_run.side_effect = [mock_encoders, mock_nvenc_fail]
+        mock_nvenc_fail = subprocess.CalledProcessError(255, ["ffmpeg"], stderr=b"nvenc unavailable")
+        mock_qsv_ok = MagicMock(returncode=0)
+        mock_run.side_effect = [mock_encoders, mock_nvenc_fail, mock_qsv_ok]
 
         codec, preset, extra_args = gaming_split.get_best_encoder()
         assert codec == "h264_qsv"
         assert preset == "veryfast"
+        assert mock_run.call_count == 3
+        qsv_cmd = mock_run.call_args_list[2].args[0]
+        assert qsv_cmd[qsv_cmd.index("-c:v") + 1] == "h264_qsv"
+        assert "s=256x256" in " ".join(qsv_cmd)
+        assert mock_run.call_args_list[2].kwargs.get("timeout") == 10
 def test_build_manual_crop_filter_defaults_to_bicubic():
     filt = gaming_split.build_manual_crop_filter(
         crop_box=gaming_split.DEFAULT_MANUAL_CROP_BOX,
@@ -99,21 +119,88 @@ def test_get_best_encoder_amf_detection():
     with patch("scripts.gaming_split._CACHED_ENCODER", None), \
          patch("subprocess.run") as mock_run:
         mock_encoders = MagicMock(stdout=" V....D h264_amf AMD AMF H.264 encoder\n")
-        mock_run.return_value = mock_encoders
+        mock_run.side_effect = [mock_encoders, MagicMock(returncode=0)]
 
         codec, preset, extra_args = gaming_split.get_best_encoder()
         assert codec == "h264_amf"
         assert preset == "speed"
+        assert mock_run.call_count == 2
+        probe_cmd = mock_run.call_args_list[1].args[0]
+        assert "s=256x256" in " ".join(probe_cmd)
+        assert "64x64" not in " ".join(probe_cmd)
 
 def test_get_best_encoder_qsv_detection():
     with patch("scripts.gaming_split._CACHED_ENCODER", None), \
          patch("subprocess.run") as mock_run:
         mock_encoders = MagicMock(stdout=" V....D h264_qsv Intel QuickSync H.264 encoder\n")
-        mock_run.return_value = mock_encoders
+        mock_run.side_effect = [mock_encoders, MagicMock(returncode=0)]
 
         codec, preset, extra_args = gaming_split.get_best_encoder()
         assert codec == "h264_qsv"
         assert preset == "veryfast"
+        assert mock_run.call_count == 2
+        probe_cmd = mock_run.call_args_list[1].args[0]
+        assert "s=256x256" in " ".join(probe_cmd)
+        assert "64x64" not in " ".join(probe_cmd)
+
+
+@pytest.mark.parametrize("hw_codec", ["h264_amf", "h264_qsv"])
+@pytest.mark.parametrize(
+    "probe_failure",
+    [
+        subprocess.CalledProcessError(171, ["ffmpeg"], stderr=b"exit 171 init failed"),
+        MagicMock(returncode=171, stderr=b"nonzero exit 171"),
+        subprocess.TimeoutExpired(["ffmpeg"], 10, stderr=b"probe timed out"),
+    ],
+)
+def test_get_best_encoder_rejects_unprobed_amf_qsv_on_failure(hw_codec, probe_failure, capsys):
+    with patch("scripts.gaming_split._CACHED_ENCODER", None), \
+         patch("subprocess.run") as mock_run:
+        mock_encoders = MagicMock(stdout=f" V....D {hw_codec} HW encoder\n")
+        mock_run.side_effect = [mock_encoders, probe_failure]
+
+        codec, preset, extra_args = gaming_split.get_best_encoder()
+        assert codec == "libx264"
+        assert preset == "ultrafast"
+        assert gaming_split._CACHED_ENCODER == ("libx264", "ultrafast", ["-crf", "18"])
+        assert mock_run.call_count == 2
+        probe_cmd = mock_run.call_args_list[1].args[0]
+        assert probe_cmd[probe_cmd.index("-c:v") + 1] == hw_codec
+        assert "s=256x256" in " ".join(probe_cmd)
+        assert "64x64" not in " ".join(probe_cmd)
+        out = capsys.readouterr().out
+        assert "[WARN]" in out
+        assert hw_codec in out
+
+
+def test_get_best_encoder_all_hw_probes_fail_falls_back_to_libx264(capsys):
+    with patch("scripts.gaming_split._CACHED_ENCODER", None), \
+         patch("subprocess.run") as mock_run:
+        mock_encoders = MagicMock(
+            stdout=(
+                " V....D h264_nvenc NVIDIA NVENC\n"
+                " V....D h264_amf AMD AMF\n"
+                " V....D h264_qsv Intel QSV\n"
+            )
+        )
+        long_stderr = ("x" * 350).encode("utf-8")
+        mock_run.side_effect = [
+            mock_encoders,
+            subprocess.CalledProcessError(1, ["ffmpeg"], stderr=long_stderr),
+            subprocess.CalledProcessError(171, ["ffmpeg"], stderr=b"amf init err"),
+            subprocess.TimeoutExpired(["ffmpeg"], 10, stderr=b"qsv timeout"),
+        ]
+
+        codec, preset, extra_args = gaming_split.get_best_encoder()
+        assert (codec, preset, extra_args) == ("libx264", "ultrafast", ["-crf", "18"])
+        assert mock_run.call_count == 4
+        out = capsys.readouterr().out
+        assert "[WARN]" in out
+        assert "h264_nvenc" in out
+        assert "h264_amf" in out
+        assert "h264_qsv" in out
+        assert "..." in out
+        assert "x" * 250 not in out
 
 def test_get_best_encoder_ffmpeg_not_found():
     with patch("scripts.gaming_split._CACHED_ENCODER", None), \
@@ -354,6 +441,8 @@ def test_get_best_hwaccel_cuda_success():
         assert "-init_hw_device" in probe_cmd
         assert probe_cmd[probe_cmd.index("-init_hw_device") + 1] == "cuda"
         assert "-hwaccel" not in probe_cmd
+        assert "s=256x256" in " ".join(probe_cmd)
+        assert "64x64" not in " ".join(probe_cmd)
 
 
 def test_get_best_hwaccel_caches_result():
@@ -1203,6 +1292,37 @@ def test_get_cuda_filters_success():
         assert probe_cmd[probe_cmd.index("-init_hw_device") + 1] == "cuda"
         assert "-vf" in probe_cmd
         assert "scale_cuda=32:32:interp_algo=bilinear" in probe_cmd[probe_cmd.index("-vf") + 1]
+        assert "s=256x256" in " ".join(probe_cmd)
+        assert "64x64" not in " ".join(probe_cmd)
+
+
+def test_probe_failures_warn_with_truncated_stderr_for_hwaccel_and_cuda_filters(capsys):
+    long_stderr = b"err_" + (b"Z" * 300)
+    with patch("scripts.gaming_split._CACHED_HWACCEL", None), \
+         patch("subprocess.run", side_effect=[
+             MagicMock(stdout="Hardware acceleration methods:\ncuda\n"),
+             subprocess.CalledProcessError(1, ["ffmpeg"], stderr=long_stderr),
+         ]):
+        assert gaming_split.get_best_hwaccel() == []
+    hw_out = capsys.readouterr().out
+    assert "[WARN]" in hw_out
+    assert "cuda hwaccel" in hw_out
+    assert "err_Z" in hw_out
+    assert "..." in hw_out
+    assert "Z" * 250 not in hw_out
+
+    with patch("scripts.gaming_split._CACHED_CUDA_FILTERS", None), \
+         patch("subprocess.run", side_effect=[
+             MagicMock(stdout=_SAMPLE_CUDA_FILTERS_OUT),
+             subprocess.CalledProcessError(1, ["ffmpeg"], stderr=long_stderr),
+         ]):
+        assert gaming_split.get_cuda_filters() == ()
+    cf_out = capsys.readouterr().out
+    assert "[WARN]" in cf_out
+    assert "cuda filters" in cf_out
+    assert "err_Z" in cf_out
+    assert "..." in cf_out
+    assert "Z" * 250 not in cf_out
 
 
 def test_get_cuda_filters_caches_result():
