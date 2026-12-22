@@ -389,9 +389,16 @@ def detect_killfeed_events(
                 box_str,
                 max_timestamp=max_timestamp,
             )
-            if scratch_path:
-                target_path = scratch_path
-                already_cropped = True
+            if not scratch_path:
+                msg = (
+                    f"[OCR] Warning: Scratch extraction failed for remote/FUSE path {video_path}; "
+                    f"skipping killfeed OCR to avoid slow direct FUSE reads."
+                )
+                print(msg, flush=True)
+                logger.warning(msg)
+                return []
+            target_path = scratch_path
+            already_cropped = True
 
         cap = cv2.VideoCapture(target_path)
         if not cap.isOpened():

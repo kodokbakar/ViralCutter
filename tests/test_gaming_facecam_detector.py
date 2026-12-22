@@ -9,6 +9,9 @@ from scripts.gaming_facecam_detector import (
     auto_detect_facecam_box,
     is_remote_or_fuse_path,
     extract_facecam_scratch_video,
+    _merge_facecam_windows,
+    _extract_facecam_window_clip,
+    _run_ffmpeg_scratch_crop,
     FACECAM_QUADRANTS,
 )
 
@@ -535,44 +538,63 @@ def test_extract_facecam_scratch_ffmpeg_failure_fallback():
 def test_detect_facecam_reactions_fuse_scratch_lifecycle(tmp_path):
     import sys
     import numpy as np
-    from unittest.mock import patch, MagicMock
+    from unittest.mock import patch, MagicMock, call
 
     fuse_video = "/content/drive/MyDrive/gaming.mp4"
-    dummy_scratch = tmp_path / "facecam_scratch_123.mp4"
-    dummy_scratch.write_bytes(b"scratch data")
+    win1 = tmp_path / "facecam_win_1.mp4"
+    win2 = tmp_path / "facecam_win_2.mp4"
+    win1.write_bytes(b"window 1 data")
+    win2.write_bytes(b"window 2 data")
+    real_exists = os.path.exists
 
     mock_cv2 = MagicMock()
-    mock_cap = MagicMock()
-    mock_cap.isOpened.return_value = True
-    mock_cap.get.side_effect = lambda prop: {
-        mock_cv2.CAP_PROP_FRAME_WIDTH: 640,
-        mock_cv2.CAP_PROP_FRAME_HEIGHT: 360,
-        mock_cv2.CAP_PROP_FPS: 30.0,
-        mock_cv2.CAP_PROP_FRAME_COUNT: 100,
-    }.get(prop, 0)
-    mock_cap.read.return_value = (True, np.zeros((360, 640, 3), dtype=np.uint8))
-    mock_cv2.VideoCapture.return_value = mock_cap
+    caps = []
+
+    def _make_cap(path):
+        cap = MagicMock()
+        cap.path = path
+        cap.isOpened.return_value = True
+        cap.get.side_effect = lambda prop: {
+            mock_cv2.CAP_PROP_FRAME_WIDTH: 640,
+            mock_cv2.CAP_PROP_FRAME_HEIGHT: 360,
+            mock_cv2.CAP_PROP_FPS: 30.0,
+            mock_cv2.CAP_PROP_FRAME_COUNT: 100,
+        }.get(prop, 0)
+        cap.read.return_value = (True, np.zeros((360, 640, 3), dtype=np.uint8))
+        caps.append(cap)
+        return cap
+
+    mock_cv2.VideoCapture.side_effect = _make_cap
 
     with patch.dict(sys.modules, {"cv2": mock_cv2}), \
-         patch("os.path.exists", side_effect=lambda p: True if p in (fuse_video, str(dummy_scratch)) else os.path.exists(p)), \
-         patch("scripts.gaming_facecam_detector.extract_facecam_scratch_video", return_value=str(dummy_scratch)) as mock_extract:
+         patch("os.path.exists", side_effect=lambda p: True if p in (fuse_video, str(win1), str(win2)) else real_exists(p)), \
+         patch("scripts.gaming_facecam_detector._extract_facecam_window_clip", side_effect=[str(win1), str(win2)]) as mock_win_extract, \
+         patch("scripts.gaming_facecam_detector.extract_facecam_scratch_video") as mock_full_extract:
 
         reactions = detect_facecam_reactions(
             fuse_video,
             facecam_box_str="0.68,0.05,0.28,0.22",
-            candidate_timestamps=[5.0, 10.0]
+            candidate_timestamps=[5.0, 10.0],
         )
 
-        mock_extract.assert_called_once_with(
-            fuse_video,
-            "0.68,0.05,0.28,0.22",
-            max_timestamp=10.0
-        )
-        mock_cv2.VideoCapture.assert_called_once_with(str(dummy_scratch))
-        # The scratch file must be removed in finally:
-        assert not dummy_scratch.exists()
-        assert mock_cap.release.called
-        assert len(reactions) == 2
+    mock_full_extract.assert_not_called()
+    assert mock_win_extract.call_count == 2
+    assert mock_win_extract.call_args_list[0].kwargs["start_sec"] == 4.5
+    assert mock_win_extract.call_args_list[0].kwargs["duration_sec"] == 1.5
+    assert mock_win_extract.call_args_list[1].kwargs["start_sec"] == 9.5
+    assert mock_win_extract.call_args_list[1].kwargs["duration_sec"] == 1.5
+
+    assert mock_cv2.VideoCapture.call_args_list == [call(str(win1)), call(str(win2))]
+    # Local offset ts - win_start = 0.5s -> center_frame = 15, offsets [-2, -1, 0, 1, 2] -> [13, 14, 15, 16, 17]
+    for cap in caps:
+        pos_calls = [c.args[1] for c in cap.set.call_args_list if c.args[0] == mock_cv2.CAP_PROP_POS_FRAMES]
+        assert pos_calls == [13, 14, 15, 16, 17]
+        assert cap.release.called
+
+    assert not win1.exists()
+    assert not win2.exists()
+    assert len(reactions) == 2
+    assert [r["timestamp"] for r in reactions] == [5.0, 10.0]
 
 
 def test_detect_facecam_reactions_fuse_cleanup_on_error(tmp_path):
@@ -580,25 +602,30 @@ def test_detect_facecam_reactions_fuse_cleanup_on_error(tmp_path):
     from unittest.mock import patch, MagicMock
 
     fuse_video = "/content/drive/MyDrive/gaming.mp4"
-    dummy_scratch = tmp_path / "facecam_scratch_err.mp4"
-    dummy_scratch.write_bytes(b"scratch data")
+    dummy_win = tmp_path / "facecam_win_err.mp4"
+    dummy_win.write_bytes(b"window data")
+    real_exists = os.path.exists
 
     mock_cv2 = MagicMock()
     mock_cv2.VideoCapture.side_effect = RuntimeError("OpenCV decoder error")
 
     with patch.dict(sys.modules, {"cv2": mock_cv2}), \
-         patch("os.path.exists", side_effect=lambda p: True if p in (fuse_video, str(dummy_scratch)) else os.path.exists(p)), \
-         patch("scripts.gaming_facecam_detector.extract_facecam_scratch_video", return_value=str(dummy_scratch)):
+         patch("os.path.exists", side_effect=lambda p: True if p in (fuse_video, str(dummy_win)) else real_exists(p)), \
+         patch("scripts.gaming_facecam_detector._extract_facecam_window_clip", return_value=str(dummy_win)) as mock_win_extract, \
+         patch("scripts.gaming_facecam_detector.extract_facecam_scratch_video") as mock_full_extract:
 
         res = detect_facecam_reactions(
             fuse_video,
             facecam_box_str="0.68,0.05,0.28,0.22",
-            candidate_timestamps=[5.0]
+            candidate_timestamps=[5.0],
         )
         assert len(res) == 1
         assert res[0]["score"] == 0.0
 
-    assert not dummy_scratch.exists()
+    mock_full_extract.assert_not_called()
+    mock_win_extract.assert_called_once()
+    mock_cv2.VideoCapture.assert_called_once_with(str(dummy_win))
+    assert not dummy_win.exists()
 
 
 def test_detect_facecam_reactions_local_path_bypasses_scratch(tmp_path):
@@ -614,6 +641,7 @@ def test_detect_facecam_reactions_local_path_bypasses_scratch(tmp_path):
     mock_cv2.VideoCapture.return_value = mock_cap
 
     with patch.dict(sys.modules, {"cv2": mock_cv2}), \
+         patch("scripts.gaming_facecam_detector._extract_facecam_window_clip") as mock_win_extract, \
          patch("scripts.gaming_facecam_detector.extract_facecam_scratch_video") as mock_extract:
 
         detect_facecam_reactions(
@@ -622,6 +650,7 @@ def test_detect_facecam_reactions_local_path_bypasses_scratch(tmp_path):
             candidate_timestamps=[5.0]
         )
 
+        assert not mock_win_extract.called
         assert not mock_extract.called
         mock_cv2.VideoCapture.assert_called_once_with(str(local_video))
 
@@ -729,8 +758,9 @@ def test_detect_facecam_reactions_with_auto_detected_box_on_fuse_path(tmp_path):
     from unittest.mock import patch, MagicMock
 
     fuse_video = "/content/drive/MyDrive/stream_clip.mp4"
-    dummy_scratch = tmp_path / "scratch_tl.mp4"
-    dummy_scratch.write_bytes(b"data")
+    dummy_win = tmp_path / "win_tl.mp4"
+    dummy_win.write_bytes(b"data")
+    real_exists = os.path.exists
 
     mock_box = FACECAM_QUADRANTS["top-left"]
 
@@ -747,22 +777,24 @@ def test_detect_facecam_reactions_with_auto_detected_box_on_fuse_path(tmp_path):
     mock_cv2.VideoCapture.return_value = mock_cap
 
     with patch.dict(sys.modules, {"cv2": mock_cv2}), \
-         patch("os.path.exists", side_effect=lambda p: True if p in (fuse_video, str(dummy_scratch)) else os.path.exists(p)), \
-         patch("scripts.gaming_facecam_detector.extract_facecam_scratch_video", return_value=str(dummy_scratch)) as mock_extract:
+         patch("os.path.exists", side_effect=lambda p: True if p in (fuse_video, str(dummy_win)) else real_exists(p)), \
+         patch("scripts.gaming_facecam_detector._extract_facecam_window_clip", return_value=str(dummy_win)) as mock_win_extract, \
+         patch("scripts.gaming_facecam_detector.extract_facecam_scratch_video") as mock_full_extract:
 
         reactions = detect_facecam_reactions(
             fuse_video,
             facecam_box_str=mock_box,
-            candidate_timestamps=[3.0]
+            candidate_timestamps=[3.0],
         )
 
-        mock_extract.assert_called_once_with(
-            fuse_video,
-            mock_box,
-            max_timestamp=3.0
-        )
-        assert not dummy_scratch.exists()
-        assert len(reactions) == 1
+    mock_full_extract.assert_not_called()
+    mock_win_extract.assert_called_once()
+    assert mock_win_extract.call_args.args == (fuse_video, mock_box)
+    assert mock_win_extract.call_args.kwargs["start_sec"] == 2.5
+    assert mock_win_extract.call_args.kwargs["duration_sec"] == 1.5
+    mock_cv2.VideoCapture.assert_called_once_with(str(dummy_win))
+    assert not dummy_win.exists()
+    assert len(reactions) == 1
 
 
 def test_detect_facecam_reactions_lazy_insightface_not_called_when_haar_detects(tmp_path):
@@ -1941,3 +1973,413 @@ def test_auto_detect_facecam_box_forwards_sample_frames_and_min_votes():
 
     assert result == FACECAM_QUADRANTS["top-left"]
     mock_quadrant.assert_called_once_with("video.mp4", sample_frames=3, min_votes=2)
+
+
+def test_merge_facecam_windows_cases():
+    assert _merge_facecam_windows([]) == []
+    assert _merge_facecam_windows([10.0]) == [(9.5, 11.0, [10.0])]
+    assert _merge_facecam_windows([0.2]) == [(0.0, 1.2, [0.2])]
+    assert _merge_facecam_windows([0.0]) == [(0.0, 1.0, [0.0])]
+    assert _merge_facecam_windows([10.0, 10.8, 12.0]) == [(9.5, 13.0, [10.0, 10.8, 12.0])]
+    assert _merge_facecam_windows([10.0, 20.0]) == [
+        (9.5, 11.0, [10.0]),
+        (19.5, 21.0, [20.0]),
+    ]
+
+
+def test_extract_facecam_window_clip_cmd_order_and_fallback(tmp_path):
+    import subprocess
+    from unittest.mock import patch
+
+    cmds = []
+    real_named_temp = tempfile.NamedTemporaryFile
+
+    def fake_temp_file(*args, **kwargs):
+        f = real_named_temp(*args, **kwargs)
+        with open(f.name, "wb") as w:
+            w.write(b"clip")
+        return f
+
+    def fake_run(cmd, **kwargs):
+        cmds.append(cmd)
+        if len(cmds) == 1:
+            raise subprocess.CalledProcessError(1, cmd)
+        with open(cmd[-1], "wb") as w:
+            w.write(b"clip")
+        return None
+
+    attempts = [
+        (["-hwaccel", "cuda"], "h264_nvenc", "p1", ["-b:v", "1M"]),
+        ([], "libx264", "ultrafast", ["-crf", "28"]),
+    ]
+
+    with patch("tempfile.NamedTemporaryFile", side_effect=fake_temp_file), \
+         patch("subprocess.run", side_effect=fake_run):
+        out = _extract_facecam_window_clip(
+            "/content/drive/MyDrive/vod.mp4",
+            "0.68,0.05,0.28,0.22",
+            start_sec=9.5,
+            duration_sec=1.5,
+            timeout_sec=30,
+            scratch_dir=str(tmp_path),
+            attempts=attempts,
+        )
+
+    assert out is not None
+    if os.path.exists(out):
+        os.remove(out)
+    assert len(cmds) == 2
+    for cmd in cmds:
+        ss_idx = cmd.index("-ss")
+        i_idx = cmd.index("-i")
+        t_idx = cmd.index("-t")
+        assert ss_idx < i_idx < t_idx
+        assert cmd[ss_idx + 1] == "9.50"
+        assert cmd[t_idx + 1] == "1.50"
+    assert "-hwaccel" in cmds[0]
+    assert "h264_nvenc" in cmds[0]
+    assert "libx264" in cmds[1]
+
+
+def test_extract_facecam_window_clip_cleans_up_on_errors(tmp_path):
+    import subprocess
+    from unittest.mock import patch
+
+    real_named_temp = tempfile.NamedTemporaryFile
+    attempts = [([], "libx264", "ultrafast", ["-crf", "28"])]
+
+    for err in (
+        subprocess.CalledProcessError(1, "ffmpeg"),
+        subprocess.TimeoutExpired(cmd=["ffmpeg"], timeout=10),
+    ):
+        created = []
+
+        def track_temp(*args, **kwargs):
+            f = real_named_temp(*args, **kwargs)
+            created.append(f.name)
+            return f
+
+        with patch("tempfile.NamedTemporaryFile", side_effect=track_temp), \
+             patch("subprocess.run", side_effect=err):
+            res = _extract_facecam_window_clip(
+                "vod.mp4",
+                "0.68,0.05,0.28,0.22",
+                start_sec=1.0,
+                duration_sec=1.5,
+                timeout_sec=10,
+                scratch_dir=str(tmp_path),
+                attempts=attempts,
+            )
+        assert res is None
+        assert len(created) == 1
+        assert not os.path.exists(created[0])
+
+    # Zero-byte output cleanup
+    created_zero = []
+
+    def track_zero_temp(*args, **kwargs):
+        f = real_named_temp(*args, **kwargs)
+        created_zero.append(f.name)
+        return f
+
+    with patch("tempfile.NamedTemporaryFile", side_effect=track_zero_temp), \
+         patch("subprocess.run"):
+        res = _extract_facecam_window_clip(
+            "vod.mp4",
+            "0.68,0.05,0.28,0.22",
+            start_sec=1.0,
+            duration_sec=1.5,
+            timeout_sec=10,
+            scratch_dir=str(tmp_path),
+            attempts=attempts,
+        )
+    assert res is None
+    assert len(created_zero) == 1
+    assert not os.path.exists(created_zero[0])
+
+
+def test_detect_facecam_reactions_fuse_window_none_aborts_no_fuse_read(capsys):
+    import sys
+    from unittest.mock import patch, MagicMock
+
+    fuse_video = "/content/drive/MyDrive/vod.mp4"
+    mock_cv2 = MagicMock()
+    real_exists = os.path.exists
+
+    with patch.dict(sys.modules, {"cv2": mock_cv2}), \
+         patch("os.path.exists", side_effect=lambda p: True if p == fuse_video else real_exists(p)), \
+         patch("scripts.gaming_facecam_detector._extract_facecam_window_clip", return_value=None) as mock_win_extract:
+        res = detect_facecam_reactions(
+            fuse_video,
+            facecam_box_str="0.68,0.05,0.28,0.22",
+            candidate_timestamps=[5.0, 20.0],
+        )
+
+    assert len(res) == 2
+    assert [r["timestamp"] for r in res] == [5.0, 20.0]
+    assert all(r["score"] == 0.0 for r in res)
+    assert mock_win_extract.call_count == 2
+    mock_cv2.VideoCapture.assert_not_called()
+    captured = capsys.readouterr()
+    assert "[FACECAM] Warning:" in captured.out
+
+
+def test_detect_facecam_reactions_fuse_consecutive_failure_fast_abort(capsys):
+    import sys
+    from unittest.mock import patch, MagicMock
+
+    fuse_video = "/content/drive/MyDrive/vod.mp4"
+    mock_cv2 = MagicMock()
+    real_exists = os.path.exists
+
+    with patch.dict(sys.modules, {"cv2": mock_cv2}), \
+         patch("os.path.exists", side_effect=lambda p: True if p == fuse_video else real_exists(p)), \
+         patch("scripts.gaming_facecam_detector._extract_facecam_window_clip", return_value=None) as mock_win_extract:
+        res = detect_facecam_reactions(
+            fuse_video,
+            facecam_box_str="0.68,0.05,0.28,0.22",
+            candidate_timestamps=[5.0, 20.0, 40.0, 60.0],
+        )
+
+    assert mock_win_extract.call_count == 2
+    mock_cv2.VideoCapture.assert_not_called()
+    assert [r["timestamp"] for r in res] == [5.0, 20.0, 40.0, 60.0]
+    assert all(r["score"] == 0.0 for r in res)
+    captured = capsys.readouterr()
+    assert "Aborting remaining sparse windows" in captured.out
+
+
+def test_detect_facecam_reactions_fuse_deadline_mid_scan(tmp_path, capsys):
+    import sys
+    import numpy as np
+    from unittest.mock import patch, MagicMock
+
+    fuse_video = "/content/drive/MyDrive/vod.mp4"
+    win1 = tmp_path / "win1.mp4"
+    win1.write_bytes(b"data")
+    real_exists = os.path.exists
+
+    mock_cv2 = MagicMock()
+    mock_cap = MagicMock()
+    mock_cap.isOpened.return_value = True
+    mock_cap.get.side_effect = lambda prop: {
+        mock_cv2.CAP_PROP_FRAME_WIDTH: 320,
+        mock_cv2.CAP_PROP_FRAME_HEIGHT: 180,
+        mock_cv2.CAP_PROP_FPS: 30.0,
+        mock_cv2.CAP_PROP_FRAME_COUNT: 90,
+    }.get(prop, 0)
+    mock_cap.read.return_value = (True, np.zeros((180, 320, 3), dtype=np.uint8))
+    mock_cv2.VideoCapture.return_value = mock_cap
+
+    # start_time=0.0, window1 check=1.0 (<10.0), window2 check=15.0 (>=10.0), summary=15.1
+    mono_values = iter([0.0, 1.0, 15.0, 15.1])
+
+    with patch.dict(sys.modules, {"cv2": mock_cv2}), \
+         patch("os.path.exists", side_effect=lambda p: True if p in (fuse_video, str(win1)) else real_exists(p)), \
+         patch("scripts.gaming_facecam_detector.time.monotonic", side_effect=lambda: next(mono_values)), \
+         patch("scripts.gaming_facecam_detector._detect_face_in_region", return_value={"bbox": (10, 10, 60, 60), "center": (35.0, 35.0), "mar": 0.25}), \
+         patch("scripts.gaming_facecam_detector._extract_facecam_window_clip", return_value=str(win1)) as mock_win_extract:
+        res = detect_facecam_reactions(
+            fuse_video,
+            facecam_box_str="0.68,0.05,0.28,0.22",
+            candidate_timestamps=[5.0, 20.0],
+            deadline_sec=10.0,
+        )
+
+    assert mock_win_extract.call_count == 1
+    assert len(res) == 2
+    assert res[0]["timestamp"] == 5.0
+    assert res[0]["score"] > 0.0
+    assert res[1]["timestamp"] == 20.0
+    assert res[1]["score"] == 0.0
+    assert not win1.exists()
+    captured = capsys.readouterr()
+    assert "Wall-clock deadline reached" in captured.out
+
+
+def test_auto_detect_facecam_quadrant_fuse_deadline_early_stop(capsys):
+    import sys
+    import types
+    import numpy as np
+    from unittest.mock import patch, MagicMock
+
+    fuse_video = "/content/drive/MyDrive/vod.mp4"
+    mock_cv2 = MagicMock()
+    mock_cap = MagicMock()
+    mock_cap.isOpened.return_value = True
+    mock_cap.get.side_effect = lambda prop: {
+        mock_cv2.CAP_PROP_FRAME_COUNT: 1000,
+        mock_cv2.CAP_PROP_FRAME_WIDTH: 1280,
+        mock_cv2.CAP_PROP_FRAME_HEIGHT: 720,
+    }.get(prop, 0)
+    mock_cap.read.return_value = (True, np.zeros((720, 1280, 3), dtype=np.uint8))
+    mock_cv2.VideoCapture.return_value = mock_cap
+    mock_cv2.CascadeClassifier.return_value = MagicMock(detectMultiScale=MagicMock(return_value=[]))
+    mock_cv2.data.haarcascades = "/dummy"
+    fake_fdi = types.SimpleNamespace(init_insightface=MagicMock(return_value=None))
+
+    # start=0.0, sample1=1.0 (<5.0), sample2=10.0 (>=5.0), end=10.1
+    mono_values = iter([0.0, 1.0, 10.0, 10.1])
+
+    with patch.dict(sys.modules, {"cv2": mock_cv2, "scripts.face_detection_insightface": fake_fdi}), \
+         patch("scripts.gaming_facecam_detector._has_cuda_onnxruntime", return_value=False), \
+         patch("scripts.gaming_facecam_detector.time.monotonic", side_effect=lambda: next(mono_values)), \
+         patch("os.path.exists", return_value=True):
+        quad, box = auto_detect_facecam_quadrant(fuse_video, sample_frames=5, min_votes=1, deadline_sec=5.0)
+
+    assert (quad, box) == (None, None)
+    assert mock_cap.read.call_count == 1
+    assert mock_cap.release.called
+    captured = capsys.readouterr()
+    assert "[FACECAM-AUTO] Warning: Wall-clock deadline reached" in captured.out
+
+
+def test_detect_facecam_reactions_fuse_empty_candidates():
+    import sys
+    from unittest.mock import patch, MagicMock
+
+    fuse_video = "/content/drive/MyDrive/vod.mp4"
+    mock_cv2 = MagicMock()
+    real_exists = os.path.exists
+
+    with patch.dict(sys.modules, {"cv2": mock_cv2}), \
+         patch("os.path.exists", side_effect=lambda p: True if p == fuse_video else real_exists(p)), \
+         patch("scripts.gaming_facecam_detector._extract_facecam_window_clip") as mock_win_extract:
+        assert detect_facecam_reactions(fuse_video, candidate_timestamps=[]) == []
+        assert detect_facecam_reactions(fuse_video, candidate_timestamps=None) == []
+
+    mock_win_extract.assert_not_called()
+    mock_cv2.VideoCapture.assert_not_called()
+
+
+def test_progress_prints_scratch_and_auto_and_reactions(tmp_path, capsys):
+    import sys
+    import collections
+    import types
+    import numpy as np
+    from unittest.mock import patch, MagicMock
+
+    Usage = collections.namedtuple("Usage", ["total", "used", "free"])
+    real_named_temp = tempfile.NamedTemporaryFile
+
+    def fake_temp(*args, **kwargs):
+        f = real_named_temp(*args, **kwargs)
+        with open(f.name, "wb") as w:
+            w.write(b"0123456789")
+        return f
+
+    with patch("shutil.disk_usage", return_value=Usage(10**9, 10**8, 9 * 10**8)), \
+         patch("tempfile.NamedTemporaryFile", side_effect=fake_temp), \
+         patch("subprocess.run"):
+        res = extract_facecam_scratch_video("video.mp4", "0.68,0.05,0.28,0.22", max_timestamp=10.0)
+    if res and os.path.exists(res):
+        os.remove(res)
+    out = capsys.readouterr().out
+    assert "[SCRATCH] Starting extraction" in out
+    assert "[SCRATCH] Extraction complete" in out
+
+    local_video = tmp_path / "local.mp4"
+    local_video.write_bytes(b"v")
+    mock_cv2 = MagicMock()
+    mock_cap = MagicMock()
+    mock_cap.isOpened.return_value = True
+    mock_cap.get.side_effect = lambda prop: {
+        mock_cv2.CAP_PROP_FRAME_COUNT: 100,
+        mock_cv2.CAP_PROP_FRAME_WIDTH: 640,
+        mock_cv2.CAP_PROP_FRAME_HEIGHT: 360,
+        mock_cv2.CAP_PROP_FPS: 30.0,
+    }.get(prop, 0)
+    mock_cap.read.return_value = (True, np.zeros((360, 640, 3), dtype=np.uint8))
+    mock_cv2.VideoCapture.return_value = mock_cap
+    mock_cv2.CascadeClassifier.return_value = MagicMock(detectMultiScale=MagicMock(return_value=[]))
+    mock_cv2.data.haarcascades = "/dummy"
+    fake_fdi = types.SimpleNamespace(init_insightface=MagicMock(return_value=None))
+
+    with patch.dict(sys.modules, {"cv2": mock_cv2, "scripts.face_detection_insightface": fake_fdi}), \
+         patch("scripts.gaming_facecam_detector._has_cuda_onnxruntime", return_value=False), \
+         patch("os.path.exists", return_value=True):
+        auto_detect_facecam_quadrant(str(local_video), sample_frames=2)
+        detect_facecam_reactions(str(local_video), facecam_box_str="0.68,0.05,0.28,0.22", candidate_timestamps=[1.0])
+
+    out = capsys.readouterr().out
+    assert "[FACECAM-AUTO] Scanning" in out
+    assert "[FACECAM-AUTO] Sample 1/2" in out
+    assert "[FACECAM] Scanning" in out
+    assert "[FACECAM] Done:" in out
+
+
+def test_run_ffmpeg_scratch_crop_deadline_skips_retry_and_timeout_short_circuits(tmp_path, capsys):
+    import subprocess
+    from unittest.mock import patch
+
+    attempts = [
+        (["-hwaccel", "cuda"], "h264_nvenc", "p1", ["-b:v", "1M"]),
+        ([], "libx264", "ultrafast", ["-crf", "28"]),
+    ]
+
+    # Case 1: attempt 1 raises CalledProcessError, monotonic advances past deadline -> skip attempt 2
+    out1 = tmp_path / "deadline_skip.mp4"
+    out1.write_bytes(b"partial")
+    mono_values = iter([2.0, 12.0])  # deadline=10.0 -> attempt 1 gets timeout=8, attempt 2 skipped
+
+    with patch("scripts.gaming_facecam_detector.time.monotonic", side_effect=lambda: next(mono_values)), \
+         patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, "ffmpeg")) as mock_run:
+        ok, fatal = _run_ffmpeg_scratch_crop(
+            "vod.mp4",
+            "0.68,0.05,0.28,0.22",
+            str(out1),
+            timeout_sec=30,
+            start_sec=1.0,
+            duration_sec=1.5,
+            attempts=attempts,
+            log_prefix="FACECAM-WIN",
+            deadline=10.0,
+        )
+
+    assert (ok, fatal) == (False, True)
+    assert mock_run.call_count == 1
+    assert mock_run.call_args.kwargs["timeout"] == 8
+    assert not out1.exists()
+    assert "Wall-clock deadline exceeded" in capsys.readouterr().out
+
+    # Case 2: TimeoutExpired short-circuits retries and unlinks partial file
+    out2 = tmp_path / "timeout_short.mp4"
+    out2.write_bytes(b"partial")
+
+    with patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd=["ffmpeg"], timeout=5)) as mock_run:
+        ok, fatal = _run_ffmpeg_scratch_crop(
+            "vod.mp4",
+            "0.68,0.05,0.28,0.22",
+            str(out2),
+            timeout_sec=5,
+            start_sec=1.0,
+            duration_sec=1.5,
+            attempts=attempts,
+            log_prefix="FACECAM-WIN",
+        )
+
+    assert (ok, fatal) == (False, True)
+    assert mock_run.call_count == 1
+    assert not out2.exists()
+
+
+def test_detect_facecam_reactions_fuse_invalid_timestamps_returns_empty():
+    import sys
+    from unittest.mock import patch, MagicMock
+
+    fuse_video = "/content/drive/MyDrive/vod.mp4"
+    mock_cv2 = MagicMock()
+    real_exists = os.path.exists
+
+    with patch.dict(sys.modules, {"cv2": mock_cv2}), \
+         patch("os.path.exists", side_effect=lambda p: True if p == fuse_video else real_exists(p)), \
+         patch("scripts.gaming_facecam_detector._extract_facecam_window_clip") as mock_win_extract:
+        res = detect_facecam_reactions(
+            fuse_video,
+            facecam_box_str="0.68,0.05,0.28,0.22",
+            candidate_timestamps=[-5.0, float("nan"), float("inf"), float("-inf")],
+        )
+
+    assert res == []
+    mock_win_extract.assert_not_called()
+    mock_cv2.VideoCapture.assert_not_called()

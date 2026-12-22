@@ -257,6 +257,38 @@ def test_detect_killfeed_events_fuse_scratch_extraction_and_cleanup():
     assert events[0]["matched_patterns"] == ["VICTORY"]
 
 
+def test_detect_killfeed_events_fuse_scratch_none_aborts_no_fuse_read(caplog, capsys):
+    fake_cv2 = MagicMock()
+    engine = MagicMock()
+
+    with patch.object(ocr_mod, "is_paddleocr_available", return_value=True), \
+         patch.object(ocr_mod, "_get_ocr_engine", return_value=engine), \
+         patch.object(ocr_mod, "release_ocr_engine") as mock_release, \
+         patch.dict(sys.modules, {"cv2": fake_cv2}), \
+         patch("scripts.gaming_facecam_detector.is_remote_or_fuse_path", return_value=True), \
+         patch("scripts.gaming_facecam_detector.extract_facecam_scratch_video", return_value=None) as mock_extract:
+        with caplog.at_level("WARNING"):
+            events = ocr_mod.detect_killfeed_events(
+                video_path="/content/drive/MyDrive/vod.mp4",
+                killfeed_box_str="0.7,0.05,0.25,0.12",
+                max_timestamp=10.0,
+                keep_engine=False,
+            )
+
+    assert events == []
+    mock_extract.assert_called_once_with(
+        "/content/drive/MyDrive/vod.mp4",
+        "0.7,0.05,0.25,0.12",
+        max_timestamp=10.0,
+    )
+    fake_cv2.VideoCapture.assert_not_called()
+    mock_release.assert_called_once()
+    captured = capsys.readouterr()
+    assert "[OCR] Warning:" in captured.out
+    assert "skipping killfeed OCR" in captured.out
+    assert any("skipping killfeed OCR" in rec.message for rec in caplog.records)
+
+
 def test_detect_killfeed_events_handles_ocr_runtime_error_and_releases(caplog):
     frames = [np.zeros((32, 32, 3), dtype=np.uint8)]
     cap = _FakeVideoCapture(frames, fps=1.0)
