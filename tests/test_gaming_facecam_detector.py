@@ -1733,6 +1733,39 @@ def test_has_cuda_onnxruntime_windows_dll_probe(monkeypatch, tmp_path):
     cdll_mock.assert_called_once_with(str(lib_path.resolve()))
 
 
+def test_has_cuda_onnxruntime_linux_preloads_shared_lib_rtld_global(monkeypatch, tmp_path):
+    import ctypes
+    import sys
+    from unittest.mock import MagicMock, call
+    import scripts.gaming_facecam_detector as gfd
+
+    monkeypatch.setattr(gfd, "_CACHED_CUDA_ORT", None)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ctypes, "RTLD_GLOBAL", 256, raising=False)
+
+    ort_dir = tmp_path / "onnxruntime"
+    capi_dir = ort_dir / "capi"
+    capi_dir.mkdir(parents=True)
+    shared_path = capi_dir / "libonnxruntime_providers_shared.so"
+    shared_path.write_bytes(b"")
+    cuda_path = capi_dir / "libonnxruntime_providers_cuda.so"
+    cuda_path.write_bytes(b"")
+
+    mock_ort = MagicMock()
+    mock_ort.__file__ = str(ort_dir / "__init__.py")
+    mock_ort.get_available_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    monkeypatch.setitem(sys.modules, "onnxruntime", mock_ort)
+
+    cdll_mock = MagicMock()
+    monkeypatch.setattr(ctypes, "CDLL", cdll_mock)
+
+    assert gfd._has_cuda_onnxruntime() is True
+    assert cdll_mock.call_args_list == [
+        call(str(shared_path.resolve()), mode=256),
+        call(str(cuda_path.resolve())),
+    ]
+
+
 def test_has_cuda_onnxruntime_false_cpu_only_and_cached(monkeypatch):
     import sys
     from unittest.mock import MagicMock

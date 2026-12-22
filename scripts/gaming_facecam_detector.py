@@ -59,6 +59,10 @@ def _has_cuda_onnxruntime() -> bool:
             return _CACHED_CUDA_ORT
 
         try:
+            if sys.platform != "win32" and hasattr(ctypes, "RTLD_GLOBAL"):
+                shared_lib = lib_path.parent / "libonnxruntime_providers_shared.so"
+                if shared_lib.is_file():
+                    ctypes.CDLL(str(shared_lib), mode=ctypes.RTLD_GLOBAL)
             ctypes.CDLL(str(lib_path))
         except OSError as exc:
             logger.warning(
