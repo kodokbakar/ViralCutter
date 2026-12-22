@@ -11,6 +11,7 @@ from scripts.gaming_facecam_detector import (
     extract_facecam_scratch_video,
     _merge_facecam_windows,
     _extract_facecam_window_clip,
+    _run_ffmpeg_scratch_crop,
     FACECAM_QUADRANTS,
 )
 
@@ -2272,3 +2273,80 @@ def test_progress_prints_scratch_and_auto_and_reactions(tmp_path, capsys):
     assert "[FACECAM-AUTO] Sample 1/2" in out
     assert "[FACECAM] Scanning" in out
     assert "[FACECAM] Done:" in out
+
+
+def test_run_ffmpeg_scratch_crop_deadline_skips_retry_and_timeout_short_circuits(tmp_path, capsys):
+    import subprocess
+    from unittest.mock import patch
+
+    attempts = [
+        (["-hwaccel", "cuda"], "h264_nvenc", "p1", ["-b:v", "1M"]),
+        ([], "libx264", "ultrafast", ["-crf", "28"]),
+    ]
+
+    # Case 1: attempt 1 raises CalledProcessError, monotonic advances past deadline -> skip attempt 2
+    out1 = tmp_path / "deadline_skip.mp4"
+    out1.write_bytes(b"partial")
+    mono_values = iter([2.0, 12.0])  # deadline=10.0 -> attempt 1 gets timeout=8, attempt 2 skipped
+
+    with patch("scripts.gaming_facecam_detector.time.monotonic", side_effect=lambda: next(mono_values)), \
+         patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, "ffmpeg")) as mock_run:
+        ok, fatal = _run_ffmpeg_scratch_crop(
+            "vod.mp4",
+            "0.68,0.05,0.28,0.22",
+            str(out1),
+            timeout_sec=30,
+            start_sec=1.0,
+            duration_sec=1.5,
+            attempts=attempts,
+            log_prefix="FACECAM-WIN",
+            deadline=10.0,
+        )
+
+    assert (ok, fatal) == (False, True)
+    assert mock_run.call_count == 1
+    assert mock_run.call_args.kwargs["timeout"] == 8
+    assert not out1.exists()
+    assert "Wall-clock deadline exceeded" in capsys.readouterr().out
+
+    # Case 2: TimeoutExpired short-circuits retries and unlinks partial file
+    out2 = tmp_path / "timeout_short.mp4"
+    out2.write_bytes(b"partial")
+
+    with patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd=["ffmpeg"], timeout=5)) as mock_run:
+        ok, fatal = _run_ffmpeg_scratch_crop(
+            "vod.mp4",
+            "0.68,0.05,0.28,0.22",
+            str(out2),
+            timeout_sec=5,
+            start_sec=1.0,
+            duration_sec=1.5,
+            attempts=attempts,
+            log_prefix="FACECAM-WIN",
+        )
+
+    assert (ok, fatal) == (False, True)
+    assert mock_run.call_count == 1
+    assert not out2.exists()
+
+
+def test_detect_facecam_reactions_fuse_invalid_timestamps_returns_empty():
+    import sys
+    from unittest.mock import patch, MagicMock
+
+    fuse_video = "/content/drive/MyDrive/vod.mp4"
+    mock_cv2 = MagicMock()
+    real_exists = os.path.exists
+
+    with patch.dict(sys.modules, {"cv2": mock_cv2}), \
+         patch("os.path.exists", side_effect=lambda p: True if p == fuse_video else real_exists(p)), \
+         patch("scripts.gaming_facecam_detector._extract_facecam_window_clip") as mock_win_extract:
+        res = detect_facecam_reactions(
+            fuse_video,
+            facecam_box_str="0.68,0.05,0.28,0.22",
+            candidate_timestamps=[-5.0, float("nan"), float("inf"), float("-inf")],
+        )
+
+    assert res == []
+    mock_win_extract.assert_not_called()
+    mock_cv2.VideoCapture.assert_not_called()

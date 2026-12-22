@@ -223,6 +223,7 @@ def _run_ffmpeg_scratch_crop(
     max_timestamp: Optional[float] = None,
     attempts: Optional[List[Tuple[List[str], str, str, List[str]]]] = None,
     log_prefix: str = "SCRATCH",
+    deadline: Optional[float] = None,
 ) -> Tuple[bool, bool]:
     """
     Runs FFmpeg crop+scale into output_path across fallback attempts.
@@ -245,6 +246,19 @@ def _run_ffmpeg_scratch_crop(
     last_err: Optional[Exception] = None
     sparse_mode = start_sec is not None and duration_sec is not None
     for idx, (att_hwaccel, att_codec, att_preset, att_extra) in enumerate(eff_attempts, start=1):
+        attempt_timeout = timeout_sec
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print(
+                    f"[{log_prefix}] Warning: Wall-clock deadline exceeded before attempt "
+                    f"{idx}/{len(eff_attempts)}; aborting extraction.",
+                    flush=True,
+                )
+                _unlink_quietly(output_path)
+                return False, True
+            attempt_timeout = max(1, min(timeout_sec, int(math.ceil(remaining))))
+
         cmd = ["ffmpeg", "-y"]
         if att_hwaccel:
             # Place hwaccel before -i; omit -hwaccel_output_format cuda because crop/scale are CPU filters.
@@ -270,7 +284,7 @@ def _run_ffmpeg_scratch_crop(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 check=True,
-                timeout=timeout_sec,
+                timeout=attempt_timeout,
             )
             last_err = None
             break
@@ -337,6 +351,7 @@ def _extract_facecam_window_clip(
     timeout_sec: int,
     scratch_dir: Optional[str] = None,
     attempts: Optional[List[Tuple[List[str], str, str, List[str]]]] = None,
+    deadline: Optional[float] = None,
 ) -> Optional[str]:
     """
     Extracts a short cropped facecam window clip into local scratch storage.
@@ -366,6 +381,7 @@ def _extract_facecam_window_clip(
             duration_sec=max(0.1, float(duration_sec)),
             attempts=attempts,
             log_prefix="FACECAM-WIN",
+            deadline=deadline,
         )
         if not ok:
             _unlink_quietly(win_path)
@@ -1171,6 +1187,7 @@ def detect_facecam_reactions(
                     timeout_sec=win_timeout,
                     scratch_dir=scratch_dir,
                     attempts=attempts,
+                    deadline=deadline,
                 )
                 if not win_path:
                     consecutive_failures += 1
