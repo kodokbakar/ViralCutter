@@ -440,3 +440,92 @@ def test_cancel_before_spawn_prevents_popen(tmp_path):
     mock_popen.assert_not_called()
     assert tx.to_status_response().status == "cancelled"
     assert not tx.part_path.exists()
+
+
+def test_import_rclone_distinct_400_errors_and_valid_file_id_source(tmp_path, monkeypatch):
+    """Distinguish no configured remotes vs non-rclone/local mount item vs missing remote."""
+    monkeypatch.setattr(gdrive_api, "VIRALS_DIR", tmp_path)
+    monkeypatch.setattr(gdrive_api, "UPLOADS_DIR", tmp_path / "uploads")
+
+    # (a) No remotes configured -> actionable 400 mentioning rclone config / Symlink
+    with patch("scripts.rclone_client.is_rclone_available", return_value=True), patch(
+        "scripts.rclone_client.list_remotes", return_value=[]
+    ):
+        res_no_remotes = client.post(
+            "/api/v1/gdrive/import",
+            json={
+                "transfer_mode": "rclone",
+                "file_id": "/content/drive/MyDrive/mounted.mp4",
+                "file_path": "/content/drive/MyDrive/mounted.mp4",
+            },
+        )
+    assert res_no_remotes.status_code == 400
+    detail_no_remotes = res_no_remotes.json()["detail"].lower()
+    assert "no rclone remotes" in detail_no_remotes
+    assert "rclone config" in detail_no_remotes
+
+    # (b) Remotes configured, but selected item is a local mount path without remote
+    with patch("scripts.rclone_client.is_rclone_available", return_value=True), patch(
+        "scripts.rclone_client.list_remotes", return_value=["gdrive"]
+    ):
+        res_local_item = client.post(
+            "/api/v1/gdrive/import",
+            json={
+                "transfer_mode": "rclone",
+                "file_id": "/content/drive/MyDrive/mounted.mp4",
+                "file_path": "/content/drive/MyDrive/mounted.mp4",
+            },
+        )
+        res_win_local = client.post(
+            "/api/v1/gdrive/import",
+            json={
+                "transfer_mode": "rclone",
+                "file_id": "C:\\drive\\mounted.mp4",
+                "file_path": "C:\\drive\\mounted.mp4",
+            },
+        )
+        res_abs_remote_path = client.post(
+            "/api/v1/gdrive/import",
+            json={
+                "transfer_mode": "rclone",
+                "remote": "gdrive",
+                "remote_path": "/content/drive/MyDrive/mounted.mp4",
+            },
+        )
+        res_missing_remote = client.post(
+            "/api/v1/gdrive/import",
+            json={
+                "transfer_mode": "rclone",
+                "file_id": "1abcDEF234",
+            },
+        )
+
+    assert res_local_item.status_code == 400
+    assert "not from an rclone remote" in res_local_item.json()["detail"].lower()
+    assert res_win_local.status_code == 400
+    assert "not from an rclone remote" in res_win_local.json()["detail"].lower()
+    assert res_abs_remote_path.status_code == 400
+    assert "relative" in res_abs_remote_path.json()["detail"].lower()
+    assert res_missing_remote.status_code == 400
+    assert "requires 'remote'" in res_missing_remote.json()["detail"].lower()
+
+    # (c) Valid rclone source via remote:path in file_id -> 202 Accepted
+    fake_proc = MagicMock()
+    fake_proc.stdout = io.StringIO("")
+    fake_proc.wait.return_value = 0
+    with patch("scripts.rclone_client.is_rclone_available", return_value=True), patch(
+        "scripts.rclone_client.find_rclone_binary", return_value="/usr/bin/rclone"
+    ), patch("scripts.rclone_client.list_remotes", return_value=["gdrive"]), patch.object(
+        gdrive_api.shutil, "disk_usage", return_value=_DiskUsage(10 * 1024**3, 0, 10 * 1024**3)
+    ), patch("webui.backend.core.gdrive_transfer_manager.subprocess.Popen", return_value=fake_proc):
+        res_valid = client.post(
+            "/api/v1/gdrive/import",
+            json={
+                "transfer_mode": "rclone",
+                "file_id": "gdrive:clips/ep1.mp4",
+                "expected_size": 1024,
+            },
+        )
+    assert res_valid.status_code == 202
+    assert res_valid.json()["mode"] == "rclone"
+    assert res_valid.json()["status"] == "queued"

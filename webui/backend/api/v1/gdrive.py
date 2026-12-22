@@ -299,17 +299,59 @@ async def list_videos(
     return []
 
 
+def _looks_like_local_path(value: Optional[str]) -> bool:
+    if not value:
+        return False
+    stripped = value.strip()
+    if not stripped:
+        return False
+    if stripped.startswith(("/", "\\")):
+        return True
+    normalized = stripped.replace("\\", "/")
+    if len(normalized) >= 3 and normalized[0].isalpha() and normalized[1] == ":" and normalized[2] == "/":
+        return True
+    current_drive_root = str(getattr(drive_browser, "DRIVE_ROOT", DRIVE_ROOT)).replace("\\", "/").rstrip("/")
+    if current_drive_root and (normalized == current_drive_root or normalized.startswith(current_drive_root + "/")):
+        return True
+    return normalized == "/content/drive" or normalized.startswith("/content/drive/")
+
+
 def _resolve_rclone_source(request: GDriveImportRequest) -> Tuple[str, str]:
+    configured = rclone_client.list_remotes()
+    if not configured:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No rclone remotes are configured yet. Run 'rclone config' in Colab or use Symlink import mode.",
+        )
+
     raw_remote = request.remote
     raw_path = request.remote_path
 
-    if not raw_remote and request.file_id and ":" in request.file_id and not request.file_id.startswith(":"):
+    if (
+        not raw_remote
+        and request.file_id
+        and ":" in request.file_id
+        and not request.file_id.startswith(":")
+        and not _looks_like_local_path(request.file_id)
+    ):
         split_remote, split_path = request.file_id.split(":", 1)
         if split_remote and split_path:
             raw_remote = split_remote
             raw_path = raw_path or split_path
 
     if not raw_remote:
+        if (
+            _looks_like_local_path(request.remote_path)
+            or _looks_like_local_path(request.file_path)
+            or _looks_like_local_path(request.file_id)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "Selected item is not from an rclone remote (local mount path cannot be imported via rclone). "
+                    "Switch to Symlink mode or select a video from an rclone remote."
+                ),
+            )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="rclone import requires 'remote' and 'remote_path' (or 'remote:path' in file_id)",
@@ -324,9 +366,17 @@ def _resolve_rclone_source(request: GDriveImportRequest) -> Tuple[str, str]:
             detail="rclone import requires 'remote_path'",
         )
 
+    if _looks_like_local_path(raw_path):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "Selected item is not from an rclone remote: 'remote_path' must be a relative path on the remote, "
+                "not a local mount path."
+            ),
+        )
+
     try:
         clean_remote = rclone_client.validate_remote_name(raw_remote)
-        configured = rclone_client.list_remotes()
         if clean_remote not in configured:
             raise ValueError(f"Remote '{clean_remote}' is not in configured rclone remotes")
         clean_remote_path = rclone_client.validate_remote_path(raw_path)
