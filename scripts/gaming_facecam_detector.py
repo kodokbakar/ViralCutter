@@ -21,14 +21,61 @@ _CACHED_CUDA_ORT: Optional[bool] = None
 
 
 def _has_cuda_onnxruntime() -> bool:
-    """Checks once whether onnxruntime exposes CUDAExecutionProvider without loading models."""
+    """Checks once whether onnxruntime exposes CUDAExecutionProvider and its shared lib loads."""
     global _CACHED_CUDA_ORT
     if _CACHED_CUDA_ORT is not None:
         return _CACHED_CUDA_ORT
     try:
+        import ctypes
+        import sys
         import onnxruntime as ort
-        _CACHED_CUDA_ORT = "CUDAExecutionProvider" in ort.get_available_providers()
-    except Exception:
+
+        if "CUDAExecutionProvider" not in ort.get_available_providers():
+            _CACHED_CUDA_ORT = False
+            return _CACHED_CUDA_ORT
+
+        ort_file = getattr(ort, "__file__", None)
+        if not isinstance(ort_file, (str, os.PathLike)):
+            logger.warning(
+                "onnxruntime reports CUDAExecutionProvider but __file__ is unavailable; falling back to CPU."
+            )
+            _CACHED_CUDA_ORT = False
+            return _CACHED_CUDA_ORT
+
+        if sys.platform == "win32":
+            lib_name = "onnxruntime_providers_cuda.dll"
+        elif sys.platform == "darwin":
+            lib_name = "libonnxruntime_providers_cuda.dylib"
+        else:
+            lib_name = "libonnxruntime_providers_cuda.so"
+
+        lib_path = Path(ort_file).resolve().parent / "capi" / lib_name
+        if not lib_path.is_file():
+            logger.warning(
+                "onnxruntime reports CUDAExecutionProvider but provider library not found: %s; falling back to CPU.",
+                lib_path,
+            )
+            _CACHED_CUDA_ORT = False
+            return _CACHED_CUDA_ORT
+
+        try:
+            if sys.platform != "win32" and hasattr(ctypes, "RTLD_GLOBAL"):
+                shared_lib = lib_path.parent / "libonnxruntime_providers_shared.so"
+                if shared_lib.is_file():
+                    ctypes.CDLL(str(shared_lib), mode=ctypes.RTLD_GLOBAL)
+            ctypes.CDLL(str(lib_path))
+        except OSError as exc:
+            logger.warning(
+                "onnxruntime CUDAExecutionProvider library failed to load (%s): %s; falling back to CPU.",
+                lib_path,
+                exc,
+            )
+            _CACHED_CUDA_ORT = False
+            return _CACHED_CUDA_ORT
+
+        _CACHED_CUDA_ORT = True
+    except Exception as exc:
+        logger.warning("onnxruntime CUDA probe failed: %s; falling back to CPU.", exc)
         _CACHED_CUDA_ORT = False
     return _CACHED_CUDA_ORT
 

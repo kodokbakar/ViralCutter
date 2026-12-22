@@ -215,6 +215,88 @@ def _check_ffmpeg(input_video_path=None):
     return lines, passed
 
 
+def _ensure_repo_root_on_path():
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+
+
+def _check_onnxruntime():
+    ok, message, error = _import_module("onnxruntime")
+    if not ok:
+        return [_warn("onnxruntime import", f"{message}: {error}")]
+
+    import onnxruntime as ort
+
+    lines = [_ok("onnxruntime version", getattr(ort, "__version__", "unknown"))]
+    try:
+        providers = list(ort.get_available_providers())
+        lines.append(_ok("onnxruntime providers", ", ".join(providers) or "none"))
+    except Exception as e:
+        lines.append(_warn("onnxruntime providers", f"failed to query: {e}"))
+        return lines
+
+    if "CUDAExecutionProvider" not in providers:
+        lines.append(_warn("onnxruntime CUDA", "CUDAExecutionProvider not listed; facecam detection will use CPU"))
+        return lines
+
+    try:
+        _ensure_repo_root_on_path()
+        from scripts.gaming_facecam_detector import _has_cuda_onnxruntime
+
+        cuda_loads = bool(_has_cuda_onnxruntime())
+    except Exception as e:
+        lines.append(_warn("onnxruntime CUDA", f"provider library probe failed: {e}"))
+        return lines
+
+    if cuda_loads:
+        lines.append(_ok("onnxruntime CUDA", "CUDAExecutionProvider library loaded successfully"))
+    else:
+        lines.append(
+            _warn(
+                "onnxruntime CUDA",
+                "CUDAExecutionProvider listed but provider library failed to load "
+                "(check CUDA 12 wheel / cuDNN compatibility); facecam detection will fall back to CPU",
+            )
+        )
+    return lines
+
+
+def _check_ffmpeg_encoder():
+    try:
+        _ensure_repo_root_on_path()
+        from scripts.gaming_split import get_best_encoder
+
+        codec, preset, extra_args = get_best_encoder()
+    except Exception as e:
+        return [_warn("ffmpeg HW encoder", f"probe failed: {e}")]
+
+    detail = f"{codec} (preset={preset})"
+    if extra_args:
+        detail += f" args={' '.join(str(a) for a in extra_args)}"
+    if codec == "h264_nvenc":
+        return [_ok("ffmpeg HW encoder", detail)]
+    return [_warn("ffmpeg HW encoder", f"{detail} (no NVENC; software or fallback encoder active)")]
+
+
+def _check_rclone():
+    try:
+        _ensure_repo_root_on_path()
+        from scripts.rclone_client import is_rclone_available, list_remotes
+
+        if not is_rclone_available():
+            return [_warn("rclone", "not installed or not found in PATH")]
+
+        remotes = list_remotes()
+    except Exception as e:
+        return [_warn("rclone", f"probe failed: {e}")]
+
+    count = len(remotes)
+    if count > 0:
+        return [_ok("rclone", f"installed ({count} remote{'s' if count != 1 else ''} configured)")]
+    return [_warn("rclone", "installed (0 remotes configured; run 'rclone config' to set up)")]
+
+
 def _verdict(cuda_ok, nvidia_ok, imports_ok, ffmpeg_ok):
     if cuda_ok and nvidia_ok and imports_ok and ffmpeg_ok:
         return [
@@ -268,6 +350,12 @@ def check_runtime(input_video_path=None):
         input_video_path=input_video_path,
     )
     lines.extend(ffmpeg_lines)
+
+    lines.append("")
+    lines.append("Optional runtime checks (non-blocking)")
+    lines.extend(_check_onnxruntime())
+    lines.extend(_check_ffmpeg_encoder())
+    lines.extend(_check_rclone())
 
     lines.extend(
         _verdict(
