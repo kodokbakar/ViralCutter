@@ -99,6 +99,51 @@ _CACHED_HWACCEL: Optional[Tuple[str, ...]] = () if "pytest" in sys.modules else 
 _REQUIRED_CUDA_FILTERS = ("scale_cuda", "overlay_cuda", "hwupload_cuda", "hwdownload")
 _CUDA_INTERP_ALGOS = ("nearest", "bilinear", "bicubic", "lanczos")
 _CACHED_CUDA_FILTERS: Optional[Tuple[str, ...]] = () if "pytest" in sys.modules else None
+_PROBE_TIMEOUT_S = 10
+_PROBE_FRAME_SIZE = "256x256"
+_PROBE_STDERR_LIMIT = 200
+
+def _format_probe_error(exc: Exception) -> str:
+    """Formats a probe failure into a concise snippet with truncated stderr."""
+    stderr = _decode_stderr(getattr(exc, "stderr", None))
+    detail = " ".join(stderr.split()) if stderr.strip() else str(exc)
+    if len(detail) > _PROBE_STDERR_LIMIT:
+        detail = detail[:_PROBE_STDERR_LIMIT] + "..."
+    return detail
+
+def _run_ffmpeg_probe(label: str, cmd: List[str]) -> bool:
+    """Runs a 1-frame FFmpeg capability probe and logs a concise warning on failure."""
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            check=True,
+            timeout=_PROBE_TIMEOUT_S,
+        )
+        returncode = getattr(res, "returncode", 0)
+        if isinstance(returncode, int) and returncode != 0:
+            err = subprocess.CalledProcessError(
+                returncode, cmd, stderr=getattr(res, "stderr", None)
+            )
+            print(f"[WARN] FFmpeg {label} probe failed: {_format_probe_error(err)}", flush=True)
+            return False
+        return True
+    except Exception as exc:
+        print(f"[WARN] FFmpeg {label} probe failed: {_format_probe_error(exc)}", flush=True)
+        return False
+
+def _probe_encoder(codec: str) -> bool:
+    """Runs a 1-frame 256x256 runtime probe for a hardware video encoder."""
+    return _run_ffmpeg_probe(
+        f"{codec} encoder",
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", f"testsrc=d=0.1:s={_PROBE_FRAME_SIZE}:r=1",
+            "-frames:v", "1",
+            "-c:v", codec,
+            "-f", "null", "-",
+        ],
+    )
 
 def get_best_hwaccel() -> List[str]:
     """
@@ -114,24 +159,22 @@ def get_best_hwaccel() -> List[str]:
             ["ffmpeg", "-hide_banner", "-hwaccels"],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=_PROBE_TIMEOUT_S,
         )
         if "cuda" in (res.stdout or "").split():
-            subprocess.run(
+            if _run_ffmpeg_probe(
+                "cuda hwaccel",
                 [
                     "ffmpeg", "-hide_banner", "-v", "error",
                     "-init_hw_device", "cuda",
-                    "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.1",
+                    "-f", "lavfi", "-i", f"color=c=black:s={_PROBE_FRAME_SIZE}:d=0.1",
                     "-frames:v", "1", "-f", "null", "-",
                 ],
-                capture_output=True,
-                check=True,
-                timeout=10,
-            )
-            _CACHED_HWACCEL = ("-hwaccel", "cuda")
-            return list(_CACHED_HWACCEL)
-    except Exception:
-        pass
+            ):
+                _CACHED_HWACCEL = ("-hwaccel", "cuda")
+                return list(_CACHED_HWACCEL)
+    except Exception as exc:
+        print(f"[WARN] FFmpeg hwaccel detection failed: {_format_probe_error(exc)}", flush=True)
     _CACHED_HWACCEL = ()
     return []
 
@@ -149,7 +192,7 @@ def get_cuda_filters() -> Tuple[str, ...]:
             ["ffmpeg", "-hide_banner", "-filters"],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=_PROBE_TIMEOUT_S,
         )
         available = set()
         for line in (res.stdout or "").splitlines():
@@ -157,22 +200,20 @@ def get_cuda_filters() -> Tuple[str, ...]:
             if len(parts) >= 2:
                 available.add(parts[1])
         if all(f in available for f in _REQUIRED_CUDA_FILTERS):
-            subprocess.run(
+            if _run_ffmpeg_probe(
+                "cuda filters",
                 [
                     "ffmpeg", "-hide_banner", "-v", "error",
                     "-init_hw_device", "cuda",
-                    "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.1",
+                    "-f", "lavfi", "-i", f"color=c=black:s={_PROBE_FRAME_SIZE}:d=0.1",
                     "-vf", "format=nv12,hwupload_cuda,scale_cuda=32:32:interp_algo=bilinear,hwdownload,format=nv12",
                     "-frames:v", "1", "-f", "null", "-",
                 ],
-                capture_output=True,
-                check=True,
-                timeout=10,
-            )
-            _CACHED_CUDA_FILTERS = _REQUIRED_CUDA_FILTERS
-            return _CACHED_CUDA_FILTERS
-    except Exception:
-        pass
+            ):
+                _CACHED_CUDA_FILTERS = _REQUIRED_CUDA_FILTERS
+                return _CACHED_CUDA_FILTERS
+    except Exception as exc:
+        print(f"[WARN] FFmpeg CUDA filter detection failed: {_format_probe_error(exc)}", flush=True)
     _CACHED_CUDA_FILTERS = ()
     return ()
 
@@ -186,29 +227,24 @@ def get_best_encoder() -> Tuple[str, str, List[str]]:
         return _CACHED_ENCODER
 
     try:
-        res = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True)
+        res = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            timeout=_PROBE_TIMEOUT_S,
+        )
         out = res.stdout or ""
 
-        # 1. Try NVENC with quick 1-frame probe
-        if "h264_nvenc" in out:
-            try:
-                probe = subprocess.run(
-                    ["ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=d=0.1:s=64x64:r=1", "-c:v", "h264_nvenc", "-f", "null", "-"],
-                    capture_output=True,
-                    check=True
-                )
-                _CACHED_ENCODER = ("h264_nvenc", DEFAULT_NVENC_PRESET, list(DEFAULT_NVENC_EXTRA_ARGS))
+        for codec, preset, extra_args in (
+            ("h264_nvenc", DEFAULT_NVENC_PRESET, DEFAULT_NVENC_EXTRA_ARGS),
+            ("h264_amf", "speed", ("-b:v", "5M")),
+            ("h264_qsv", "veryfast", ("-b:v", "5M")),
+        ):
+            if codec in out and _probe_encoder(codec):
+                _CACHED_ENCODER = (codec, preset, list(extra_args))
                 return _CACHED_ENCODER
-            except Exception:
-                pass
-        if "h264_amf" in out:
-            _CACHED_ENCODER = ("h264_amf", "speed", ["-b:v", "5M"])
-            return _CACHED_ENCODER
-        if "h264_qsv" in out:
-            _CACHED_ENCODER = ("h264_qsv", "veryfast", ["-b:v", "5M"])
-            return _CACHED_ENCODER
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[WARN] FFmpeg encoder detection failed: {_format_probe_error(exc)}", flush=True)
     _CACHED_ENCODER = ("libx264", "ultrafast", ["-crf", "18"])
     return _CACHED_ENCODER
 
